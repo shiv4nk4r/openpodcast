@@ -34,9 +34,10 @@ export function formatSpeed(bytesPerSec: number): string {
 export function formatEta(sec: number | null): string {
   if (sec == null || !Number.isFinite(sec) || sec < 0) return "Calculating…";
   if (sec < 1) return "Almost done";
-  if (sec < 60) return `~${Math.ceil(sec)}s left`;
-  const m = Math.floor(sec / 60);
-  const s = Math.ceil(sec % 60);
+  const seconds = Math.ceil(sec);
+  if (seconds < 60) return `~${seconds}s left`;
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
   if (m < 60) return s > 0 ? `~${m}m ${s}s left` : `~${m}m left`;
   const h = Math.floor(m / 60);
   const rm = m % 60;
@@ -55,12 +56,12 @@ export function computeTransferStats(
     return { bytes: 0, total: 1, pct: 0, bytesPerSec: 0, etaSec: null };
   }
   const total = Math.max(1, latest.total);
-  const bytes = Math.min(latest.bytes, total);
+  const bytes = Math.max(0, Math.min(latest.bytes, total));
   const pct = Math.min(100, Math.max(0, (bytes / total) * 100));
 
   // Prefer a ~2–4s window for instantaneous rate.
   let bytesPerSec = 0;
-  for (let i = samples.length - 1; i > 0; i--) {
+  for (let i = 1; i < samples.length; i++) {
     const a = samples[i - 1];
     const b = samples[i];
     const dt = (b.at - a.at) / 1000;
@@ -99,7 +100,12 @@ export function pushSample(
   at = Date.now(),
   max = 24,
 ): TransferSample[] {
-  const next = [...prev, { bytes, total, at }];
+  const latest = prev[prev.length - 1];
+  // Reset after a retry. Coalesce bursts so fast file sends still have an
+  // elapsed time window long enough to calculate throughput.
+  const history = latest && (bytes < latest.bytes || at < latest.at) ? [] : prev;
+  const coalesce = history.length >= 2 && at - history[history.length - 2].at < 100;
+  const next = [...(coalesce ? history.slice(0, -1) : history), { bytes, total, at }];
   // Drop samples older than 8s, but keep at least 2.
   const cutoff = at - 8000;
   const trimmed = next.filter((s, i) => s.at >= cutoff || i >= next.length - 2);

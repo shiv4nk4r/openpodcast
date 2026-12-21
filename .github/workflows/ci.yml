@@ -27,6 +27,7 @@ jobs:
           node-version: lts/*
           cache: npm
       - run: npm ci
+      - run: npm test
       - run: npx tsc --noEmit
       - run: npm run build
 
@@ -68,3 +69,6 @@ jobs:
       - name: cargo check
         working-directory: src-tauri
         run: cargo check --locked
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --lib --locked

@@ -11,6 +11,16 @@ import {
 } from "../lib/eq";
 import { resolutionToSize } from "../lib/studioQuality";
 
+/** Route the Web Audio graph itself, including the mic test and live call. */
+export async function routeOutput(context: AudioContext, deviceId: string) {
+  const output = context as AudioContext & { setSinkId?: (id: string) => Promise<void> };
+  try {
+    await output.setSinkId?.(deviceId);
+  } catch (error) {
+    console.warn("Could not switch audio output", error);
+  }
+}
+
 export type RecordSink = {
   /** Called for each MediaRecorder timeslice — write to disk immediately. */
   onChunk: (chunk: Blob) => void | Promise<void>;
@@ -21,6 +31,9 @@ export function useLocalMedia(opts: {
   video: boolean;
   audio: boolean;
   echoCancellation?: boolean;
+  initialMicOn?: boolean;
+  initialCamOn?: boolean;
+  speakerId?: string;
   /** When true, caller must invoke start() with preferred device IDs. */
   skipAutoStart?: boolean;
   resolution?: string;
@@ -32,6 +45,8 @@ export function useLocalMedia(opts: {
   /** Combined processed audio + camera video — used for record / P2P. */
   const streamRef = useRef<MediaStream | null>(null);
   /** Raw getUserMedia — stop tracks here on teardown / device change. */
+  const generation = useRef(0);
+  const enabledTracks = useRef({ audio: opts.initialMicOn ?? true, video: opts.initialCamOn ?? true });
   const rawStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -62,6 +77,7 @@ export function useLocalMedia(opts: {
   const [streamEpoch, setStreamEpoch] = useState(0);
 
   const stopAudioGraph = () => {
+    processedDestRef.current?.stream.getTracks().forEach((t) => t.stop());
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     rafRef.current = 0;
     monitorGainRef.current = null;
@@ -218,6 +234,9 @@ export function useLocalMedia(opts: {
 
   const start = useCallback(
     async (deviceIds?: { audio?: string; video?: string }) => {
+      if (recorderRef.current) return;
+      const request = ++generation.current;
+      setReady(false);
       setError(null);
       try {
         rawStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -264,12 +283,14 @@ export function useLocalMedia(opts: {
             video: videoConstraints(true),
           });
         } catch (first) {
+          if (request !== generation.current) return;
           try {
             raw = await navigator.mediaDevices.getUserMedia({
               audio: audioConstraints(false),
               video: videoConstraints(false),
             });
           } catch (second) {
+            if (request !== generation.current) return;
             if (opts.audio && opts.video) {
               raw = await navigator.mediaDevices.getUserMedia({
                 audio: audioConstraints(false),
@@ -280,6 +301,12 @@ export function useLocalMedia(opts: {
             }
           }
         }
+        if (request !== generation.current) {
+          raw.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        raw.getAudioTracks().forEach((t) => { t.enabled = enabledTracks.current.audio; });
+        raw.getVideoTracks().forEach((t) => { t.enabled = enabledTracks.current.video; });
         rawStreamRef.current = raw;
 
         let combined: MediaStream = raw;
@@ -299,12 +326,17 @@ export function useLocalMedia(opts: {
           videoRef.current.controls = false;
           videoRef.current.disablePictureInPicture = true;
           videoRef.current.srcObject = combined;
-          await videoRef.current.play().catch(() => undefined);
+          void videoRef.current.play().catch(() => undefined);
         }
-        const list = await navigator.mediaDevices.enumerateDevices();
-        setDevices(list);
         setReady(true);
+        const list = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+        if (request === generation.current) setDevices(list);
       } catch (e) {
+        if (request !== generation.current) return;
+        rawStreamRef.current?.getTracks().forEach((t) => t.stop());
+        rawStreamRef.current = null;
+        streamRef.current = null;
+        stopAudioGraph();
         setError(String(e));
         setReady(false);
       }
@@ -317,12 +349,18 @@ export function useLocalMedia(opts: {
       void start();
     }
     return () => {
+      generation.current++;
       stopAudioGraph();
       rawStreamRef.current?.getTracks().forEach((t) => t.stop());
       rawStreamRef.current = null;
       streamRef.current = null;
     };
   }, [start, opts.skipAutoStart]);
+
+  useEffect(() => {
+    const ctx = audioCtxRef.current;
+    if (ctx && opts.speakerId) void routeOutput(ctx, opts.speakerId);
+  }, [opts.speakerId, streamEpoch]);
 
   // Seed EQ from settings once when the active profile id changes (not on every object identity).
   const eqSeedId = opts.eqProfile?.id;
@@ -361,6 +399,7 @@ export function useLocalMedia(opts: {
   }, []);
 
   const toggleTrack = (kind: "audio" | "video", enabled: boolean) => {
+    enabledTracks.current[kind] = enabled;
     // Mute at the raw mic so EQ / dest go silent; video on the shared track refs.
     const target = kind === "audio" ? rawStreamRef.current : streamRef.current;
     target?.getTracks().forEach((t) => {
@@ -396,7 +435,7 @@ export function useLocalMedia(opts: {
       .then(task)
       .catch((e) => {
         writeErrorRef.current = String(e);
-        console.error("Video chunk write failed", e);
+        setError(`Video could not be written. ${String(e)}`);
       });
     return writeQueueRef.current;
   };
@@ -418,6 +457,11 @@ export function useLocalMedia(opts: {
             ? "video/webm"
             : "";
     const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    rec.onerror = (event) => {
+      const msg = (event as Event & { error?: DOMException }).error?.message ?? "Camera recording failed";
+      writeErrorRef.current = msg;
+      setError(msg);
+    };
     rec.ondataavailable = (e) => {
       if (!e.data.size) return;
       if (streamingRef.current && sink?.onChunk) {
@@ -435,21 +479,20 @@ export function useLocalMedia(opts: {
 
   const stopRecording = async (): Promise<Blob | null> => {
     const rec = recorderRef.current;
-    if (!rec) {
-      await Promise.race([
-        writeQueueRef.current,
-        new Promise<void>((r) => setTimeout(r, 15_000)),
-      ]);
-      return null;
-    }
+    if (!rec) return null;
     const streamed = streamingRef.current;
     const mimeType = rec.mimeType || "video/webm";
 
     if (rec.state !== "inactive") {
       await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          writeErrorRef.current ??= "Timed out waiting for the last video frame";
+          finish();
+        }, 8000);
         let settled = false;
         const finish = () => {
           if (settled) return;
+          window.clearTimeout(timer);
           settled = true;
           resolve();
         };
@@ -464,20 +507,13 @@ export function useLocalMedia(opts: {
         } catch {
           finish();
         }
-        window.setTimeout(finish, 8_000);
+
       });
     }
+    // Never finish the file (or start sending it) while writes are pending.
+    rec.ondataavailable = null;
+    await writeQueueRef.current;
     recorderRef.current = null;
-
-    await Promise.race([
-      writeQueueRef.current,
-      new Promise<void>((resolve) => {
-        window.setTimeout(() => {
-          console.warn("Video chunk write queue timed out during stop");
-          resolve();
-        }, 45_000);
-      }),
-    ]);
     streamingRef.current = false;
     if (writeErrorRef.current) {
       throw new Error(writeErrorRef.current);

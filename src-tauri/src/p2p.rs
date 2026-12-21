@@ -92,11 +92,15 @@ pub enum PeerMessage {
     },
     FileDone {
         file_name: String,
+        #[serde(default)]
+        last: Option<bool>,
     },
-    /// Host → guest: bytes already on disk (optional; resume_from is primary).
+    /// Host confirms the actual resume cursor and, separately, the completed file.
     FileAck {
         file_name: String,
         received: u64,
+        #[serde(default)]
+        complete: Option<bool>,
     },
     Reaction {
         from: String,
@@ -178,6 +182,7 @@ pub struct PeerStream {
 
 /// Keeps the guest↔host QUIC session alive after join (Waiting / Admit).
 pub struct GuestSession {
+    acks: FileAcks,
     _endpoint: Endpoint,
     _conn: iroh::endpoint::Connection,
     send: GuestSend,
@@ -193,6 +198,10 @@ impl Drop for GuestSession {
 }
 
 impl GuestSession {
+    pub fn transfer_handles(&self) -> (GuestSend, FileAcks) {
+        (self.send.clone(), self.acks.resubscribe())
+    }
+
     pub fn send_handle(&self) -> GuestSend {
         self.send.clone()
     }
@@ -232,6 +241,7 @@ impl PeerStream {
             mut recv,
         } = self;
         let send = Arc::new(tokio::sync::Mutex::new(send));
+        let (ack_tx, acks) = tokio::sync::broadcast::channel(16);
         let reader = tokio::spawn(async move {
             loop {
                 match read_frame(&mut recv).await {
@@ -274,9 +284,8 @@ impl PeerStream {
                     Ok(PeerMessage::RecordStop) => {
                         let _ = record_tx.send(RecordEvent::Stop);
                     }
-                    Ok(PeerMessage::FileAck { .. }) => {
-                        // Consumed by send_file_on while holding the send side;
-                        // acks during idle are ignored.
+                    Ok(PeerMessage::FileAck { file_name, received, complete }) => {
+                        let _ = ack_tx.send((file_name, received, complete));
                     }
                     Ok(PeerMessage::Leave { .. }) | Err(_) => break,
                     Ok(_) => {}
@@ -287,6 +296,7 @@ impl PeerStream {
             _endpoint,
             _conn,
             send,
+            acks,
             reader: Some(reader),
         }
     }
@@ -320,7 +330,7 @@ pub async fn wait_until_dialable(endpoint: &Endpoint) -> Result<(), String> {
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(
-                "Could not reach an iroh relay. Check that this Mac is online (not captive Wi‑Fi) and try again."
+                "Could not reach an iroh relay. Check that this computer is online (not captive Wi‑Fi) and try again."
                     .into(),
             );
         }
@@ -379,8 +389,8 @@ impl StudioHost {
         let ep_accept = endpoint.clone();
         let ep_keepalive = endpoint.clone();
 
-        // Keep the relay registration warm so invites stay dialable.
-        tokio::spawn(async move {
+        // End the relay task together with the accept loop.
+        let keepalive = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(20)).await;
                 let _ = tokio::time::timeout(Duration::from_secs(8), ep_keepalive.online()).await;
@@ -442,6 +452,7 @@ impl StudioHost {
                     }
                 }
             }
+            keepalive.abort();
         });
 
         Ok(Self {
@@ -506,7 +517,7 @@ impl StudioHost {
     }
 
     pub fn guest_send_handles(&self) -> Vec<GuestSend> {
-        self.guest_sends.lock().values().cloned().collect()
+        admitted_sends(&self.peers, &self.guest_sends, None)
     }
 
     pub fn guest_send(&self, participant_id: &str) -> Option<GuestSend> {
@@ -599,6 +610,19 @@ fn build_roster(peers: &Mutex<HashMap<String, PeerInfo>>, host_name: &str) -> Ve
     list
 }
 
+fn admitted_sends(
+    peers: &Mutex<HashMap<String, PeerInfo>>,
+    sends: &Mutex<HashMap<String, GuestSend>>,
+    except: Option<&str>,
+) -> Vec<GuestSend> {
+    let peers = peers.lock();
+    let sends = sends.lock();
+    peers.values()
+        .filter(|p| p.admitted && except != Some(p.id.as_str()))
+        .filter_map(|p| sends.get(&p.id).cloned())
+        .collect()
+}
+
 async fn publish_roster(
     peers: &Mutex<HashMap<String, PeerInfo>>,
     guest_sends: &Mutex<HashMap<String, GuestSend>>,
@@ -609,7 +633,7 @@ async fn publish_roster(
     let _ = roster_tx.send(RosterEvent {
         peers: list.clone(),
     });
-    let targets: Vec<GuestSend> = guest_sends.lock().values().cloned().collect();
+    let targets = admitted_sends(peers, guest_sends, None);
     let msg = PeerMessage::PeerList { peers: list };
     for send in targets {
         let mut guard = send.lock().await;
@@ -620,18 +644,14 @@ async fn publish_roster(
 }
 
 async fn forward_preview_except(
+    peers: &Mutex<HashMap<String, PeerInfo>>,
     guest_sends: &Mutex<HashMap<String, GuestSend>>,
     except_id: &str,
     participant_id: String,
     jpeg_b64: Option<String>,
     pcm_b64: Option<String>,
 ) {
-    let targets: Vec<GuestSend> = guest_sends
-        .lock()
-        .iter()
-        .filter(|(id, _)| id.as_str() != except_id)
-        .map(|(_, s)| s.clone())
-        .collect();
+    let targets = admitted_sends(peers, guest_sends, Some(except_id));
     if targets.is_empty() {
         return;
     }
@@ -715,9 +735,6 @@ async fn handle_guest(
                     return Ok(());
                 }
                 tracing::info!(%participant_id, %name, "guest transfer hello");
-                guest_sends
-                    .lock()
-                    .insert(participant_id.clone(), send.clone());
                 {
                     let mut s = send.lock().await;
                     write_frame(
@@ -786,7 +803,16 @@ async fn handle_guest(
                         .await?;
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        _ = conn.closed() => {
+                            peers.lock().remove(&participant_id);
+                            guest_sends.lock().remove(&participant_id);
+                            let name = live_host_name.lock().clone();
+                            publish_roster(&peers, &guest_sends, &name, &roster_tx).await;
+                            return Ok(());
+                        }
+                    }
                 }
                 {
                     let name = live_host_name.lock().clone();
@@ -795,13 +821,13 @@ async fn handle_guest(
             }
 
             // Shared loop: live studio media + (resumable) HQ track receive.
-            let mut incoming: HashMap<String, (std::fs::File, u64, u64, String)> = HashMap::new();
+            let mut incoming: HashMap<String, IncomingTrack> = HashMap::new();
             loop {
                 match read_frame(&mut recv).await {
                     Ok(PeerMessage::Leave { .. }) => {
-                        peers.lock().remove(&participant_id);
-                        guest_sends.lock().remove(&participant_id);
                         if !transfer_only {
+                            peers.lock().remove(&participant_id);
+                            guest_sends.lock().remove(&participant_id);
                             let name = live_host_name.lock().clone();
                             publish_roster(&peers, &guest_sends, &name, &roster_tx).await;
                         }
@@ -812,7 +838,7 @@ async fn handle_guest(
                         jpeg_b64,
                         pcm_b64,
                     }) => {
-                        if transfer_only {
+                        if transfer_only || pid != participant_id {
                             continue;
                         }
                         if let Some(ref pcm) = pcm_b64 {
@@ -824,6 +850,7 @@ async fn handle_guest(
                             pcm_b64: pcm_b64.clone(),
                         });
                         forward_preview_except(
+                            &peers,
                             &guest_sends,
                             &pid,
                             pid.clone(),
@@ -836,99 +863,69 @@ async fn handle_guest(
                         participant_id: pid,
                         file_name,
                         size,
-                        sha256: _,
+                        sha256,
                         resume_from,
                     }) => {
-                        let Some(safe) = safe_track_file_name(&file_name) else {
-                            tracing::warn!("rejecting unsafe track name {file_name}");
+                        let Some(safe) = safe_track_file_name(&file_name) else { continue };
+                        if pid != participant_id || pid == "host" || !safe.starts_with(&format!("{pid}-")) {
                             continue;
-                        };
-                        let Some(dir) = track_inbox.lock().clone() else {
-                            tracing::warn!("track inbox not set; dropping {safe}");
-                            continue;
-                        };
-                        let dest = dir.join(&safe);
-                        let existing = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                        let start = resume_from.min(existing).min(size);
-                        match open_track_file(&dest, start) {
-                            Ok(f) => {
-                                incoming.insert(safe.clone(), (f, size, start, pid.clone()));
-                                {
-                                    let mut s = send.lock().await;
-                                    let _ = write_frame(
-                                        &mut s,
-                                        &PeerMessage::FileAck {
-                                            file_name: safe.clone(),
-                                            received: start,
-                                        },
-                                    )
-                                    .await;
-                                }
-                                let _ = transfer_tx.send(TransferEvent {
-                                    participant_id: pid,
-                                    file_name: safe,
-                                    status: "receiving".into(),
-                                    bytes_received: start,
-                                    total_bytes: size,
-                                    overall_bytes: start,
-                                    overall_total: size,
-                                });
-                            }
-                            Err(e) => tracing::warn!("open track file failed: {e}"),
+                        }
+                        let Some(dir) = track_inbox.lock().clone() else { continue };
+                        let track = IncomingTrack::open(dir, &safe, size, resume_from, sha256)?;
+                        let start = track.received;
+                        incoming.insert(safe.clone(), track);
+                        {
+                            let mut s = send.lock().await;
+                            write_frame(&mut s, &PeerMessage::FileAck {
+                                file_name: safe.clone(),
+                                received: start,
+                                complete: Some(false),
+                            }).await?;
+                        }
+                        report_track(&transfer_tx, &pid, &safe, start, size, "receiving");
+                    }
+                    Ok(PeerMessage::FileChunk { file_name, offset, data_b64 }) => {
+                        if let Some(track) = incoming.get_mut(&file_name) {
+                            let bytes = base64::engine::general_purpose::STANDARD
+                                .decode(&data_b64).map_err(|e| e.to_string())?;
+                            track.append(offset, &bytes)?;
+                            report_track(&transfer_tx, &participant_id, &file_name,
+                                track.received, track.size, "receiving");
                         }
                     }
-                    Ok(PeerMessage::FileChunk {
-                        file_name,
-                        offset: _,
-                        data_b64,
-                    }) => {
-                        let Some(safe) = safe_track_file_name(&file_name) else {
-                            continue;
-                        };
-                        if let Some((file, total, received, pid)) = incoming.get_mut(&safe) {
-                            match base64::engine::general_purpose::STANDARD.decode(&data_b64) {
-                                Ok(bytes) => {
-                                    if let Err(e) = file.write_all(&bytes) {
-                                        tracing::warn!("write track chunk failed: {e}");
-                                        continue;
-                                    }
-                                    *received += bytes.len() as u64;
-                                    let _ = transfer_tx.send(TransferEvent {
-                                        participant_id: pid.clone(),
-                                        file_name: safe,
-                                        status: "receiving".into(),
-                                        bytes_received: *received,
-                                        total_bytes: *total,
-                                        overall_bytes: *received,
-                                        overall_total: *total,
-                                    });
-                                }
-                                Err(e) => tracing::warn!("bad track chunk: {e}"),
+                    Ok(PeerMessage::FileDone { file_name, last }) => {
+                        if let Some(track) = incoming.remove(&file_name) {
+                            let size = track.size;
+                            // Verification may read a large file. Keep it off the network runtime.
+                            let result = tokio::task::spawn_blocking(move || track.finish())
+                                .await.map_err(|e| e.to_string())?;
+                            let status = if result.is_err() {
+                                "error"
+                            } else if last.unwrap_or_else(|| file_name.contains("-video.")) {
+                                "done"
+                            } else {
+                                "file_saved"
+                            };
+                            let received = if result.is_ok() { size } else { 0 };
+                            {
+                                let mut s = send.lock().await;
+                                write_frame(&mut s, &PeerMessage::FileAck {
+                                    file_name: file_name.clone(),
+                                    received,
+                                    complete: Some(true),
+                                }).await?;
                             }
-                        }
-                    }
-                    Ok(PeerMessage::FileDone { file_name }) => {
-                        let Some(safe) = safe_track_file_name(&file_name) else {
-                            continue;
-                        };
-                        if let Some((mut file, total, received, pid)) = incoming.remove(&safe) {
-                            let _ = file.flush();
-                            let _ = transfer_tx.send(TransferEvent {
-                                participant_id: pid,
-                                file_name: safe,
-                                status: "done".into(),
-                                bytes_received: received,
-                                total_bytes: total,
-                                overall_bytes: received,
-                                overall_total: total,
-                            });
+                            report_track(&transfer_tx, &participant_id, &file_name, received, size, status);
+                            if let Err(e) = result {
+                                tracing::warn!("Could not finalize guest track: {e}");
+                            }
                         }
                     }
                     Ok(_) => {}
                     Err(_) => {
-                        peers.lock().remove(&participant_id);
-                        guest_sends.lock().remove(&participant_id);
                         if !transfer_only {
+                            peers.lock().remove(&participant_id);
+                            guest_sends.lock().remove(&participant_id);
                             let name = live_host_name.lock().clone();
                             publish_roster(&peers, &guest_sends, &name, &roster_tx).await;
                         }
@@ -940,6 +937,71 @@ async fn handle_guest(
         _ => {}
     }
     Ok(())
+}
+
+fn report_track(tx: &TransferBus, pid: &str, name: &str, bytes: u64, size: u64, status: &str) {
+    let _ = tx.send(TransferEvent {
+        participant_id: pid.into(),
+        file_name: name.into(),
+        status: status.into(),
+        bytes_received: bytes,
+        total_bytes: size,
+        overall_bytes: bytes,
+        overall_total: size,
+    });
+}
+
+struct IncomingTrack {
+    file: std::fs::File,
+    partial: PathBuf,
+    destination: PathBuf,
+    size: u64,
+    received: u64,
+    sha256: String,
+}
+
+impl IncomingTrack {
+    fn open(dir: PathBuf, name: &str, size: u64, resume: u64, sha256: String) -> Result<Self, String> {
+        let destination = dir.join(name);
+        let partial = dir.join(format!("{name}.part"));
+        let existing = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+        let received = resume.min(existing).min(size);
+        let file = open_track_file(&partial, received)?;
+        Ok(Self { file, partial, destination, size, received, sha256 })
+    }
+
+    fn append(&mut self, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        if offset != self.received || bytes.len() as u64 > self.size - self.received {
+            return Err("Out-of-order or oversized guest track chunk".into());
+        }
+        self.file.write_all(bytes).map_err(|e| e.to_string())?;
+        self.received += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        if self.received != self.size || self.size == 0 {
+            return Err("Incomplete guest track".into());
+        }
+        self.file.sync_all().map_err(|e| e.to_string())?;
+        drop(self.file);
+        let mut source = std::fs::File::open(&self.partial).map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        let mut buf = vec![0; 256 * 1024];
+        loop {
+            let n = source.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 { break; }
+            hash.update(&buf[..n]);
+        }
+        drop(source);
+        if hex::encode(hash.finalize()) != self.sha256 {
+            let _ = std::fs::remove_file(&self.partial);
+            return Err("Guest track checksum mismatch".into());
+        }
+        std::fs::rename(self.partial, self.destination).map_err(|e| e.to_string())
+    }
 }
 
 fn open_track_file(path: &PathBuf, resume_from: u64) -> Result<std::fs::File, String> {
@@ -1203,8 +1265,27 @@ async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<PeerMessage
     serde_json::from_slice(&buf).map_err(|e| e.to_string())
 }
 
+pub type FileAcks = tokio::sync::broadcast::Receiver<(String, u64, Option<bool>)>;
+
+async fn confirmed_offset(acks: &mut FileAcks, name: &str, complete: bool) -> Result<u64, String> {
+    let wait = if complete { 180 } else { 20 };
+    tokio::time::timeout(Duration::from_secs(wait), async {
+        loop {
+            let (file, bytes, done) = acks.recv().await.map_err(|e| e.to_string())?;
+            if file != name { continue; }
+            // Legacy hosts only acknowledge the offer, never the final file.
+            let done = done.ok_or_else(|| "Host update required for verified uploads".to_string())?;
+            if done == complete {
+                return Ok::<u64, String>(bytes);
+            }
+        }
+    }).await.map_err(|_| "Host did not confirm the file. Check that both apps are updated.".to_string())?
+}
+
 pub async fn send_file_on(
     send: GuestSend,
+    acks: &mut FileAcks,
+    last: bool,
     participant_id: &str,
     path: &PathBuf,
     resume_from: u64,
@@ -1256,15 +1337,12 @@ pub async fn send_file_on(
     )
     .await?;
 
-    if resume_from >= size {
-        write_frame(
-            &mut guard,
-            &PeerMessage::FileDone {
-                file_name: file_name.clone(),
-            },
-        )
-        .await?;
-        return Ok(());
+    let resume_from = confirmed_offset(acks, &file_name, false).await?;
+    if resume_from > size {
+        return Err("Host returned an invalid transfer offset".into());
+    }
+    if let Some((id, name)) = progress_key.as_ref() {
+        crate::transfer_queue::update_offset(id, name, resume_from)?;
     }
 
     let mut f = tokio::fs::File::open(path)
@@ -1317,16 +1395,21 @@ pub async fn send_file_on(
             }
         }
     }
-    if let Some((id, name)) = progress_key.as_ref() {
-        let _ = crate::transfer_queue::update_offset(id, name, offset);
-    }
     write_frame(
         &mut guard,
         &PeerMessage::FileDone {
             file_name: file_name.clone(),
+            last: Some(last),
         },
     )
     .await?;
+    let confirmed = confirmed_offset(acks, &file_name, true).await?;
+    if confirmed != size || confirmed == 0 {
+        return Err("Host could not verify the saved track".into());
+    }
+    if let Some((id, name)) = progress_key.as_ref() {
+        crate::transfer_queue::update_offset(id, name, confirmed)?;
+    }
     emit(size, "done");
     Ok(())
 }
@@ -1336,6 +1419,47 @@ pub async fn send_file_on(
 mod tests {
     use super::*;
     use crate::models::StudioSettings;
+
+    #[test]
+    fn incomplete_chunks_do_not_replace_existing_media() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let name = "guest-video.webm";
+        let dest = dir.join(name);
+        std::fs::write(&dest, b"old").unwrap();
+        let hash = hex::encode(Sha256::digest(b"abcdef"));
+        let mut track = IncomingTrack::open(dir.clone(), name, 6, 0, hash.clone()).unwrap();
+        assert!(track.append(2, b"abc").is_err());
+        assert!(track.append(0, b"oversize").is_err());
+        track.append(0, b"abc").unwrap();
+        assert!(track.finish().is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+
+        // Guest thought five bytes were sent but the host only has three.
+        let mut resumed = IncomingTrack::open(dir.clone(), name, 6, 5, hash.clone()).unwrap();
+        assert_eq!(resumed.received, 3);
+        resumed.append(3, b"def").unwrap();
+        resumed.finish().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+
+        let mut corrupt = IncomingTrack::open(dir.clone(), name, 6, 0, hash).unwrap();
+        corrupt.append(0, b"abcdez").unwrap();
+        assert!(corrupt.finish().is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ack_must_match_file_and_stage() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        tx.send(("other".to_string(), 100, Some(true))).unwrap();
+        tx.send(("track".to_string(), 15, Some(false))).unwrap();
+        tx.send(("track".to_string(), 30, Some(true))).unwrap();
+        assert_eq!(confirmed_offset(&mut rx, "track", true).await.unwrap(), 30);
+        tx.send(("old".to_string(), 0, None)).unwrap();
+        assert!(confirmed_offset(&mut rx, "old", false).await.is_err());
+    }
 
     #[test]
     fn rejects_v1_lan_ticket() {
@@ -1362,7 +1486,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "Requires live iroh relay connectivity"]
     async fn host_guest_iroh_hello() {
+        let aec = crate::aec::AecEngine::new().unwrap();
         let studio = StudioSettings {
             name: "Test".into(),
             mode: crate::models::StudioMode::AudioVideo,
@@ -1379,6 +1505,7 @@ mod tests {
             preview_tx.clone(),
             roster_tx.clone(),
             transfer_tx,
+            aec.clone(),
         )
         .await
         .expect("host start");
@@ -1398,13 +1525,15 @@ mod tests {
             peers.iter().any(|p| p.id == "guest-1" && !p.admitted),
             "expected waiting guest in peer list: {peers:?}"
         );
-        let _session = stream.hold_open(preview_tx, roster_tx, record_tx);
+        let _session = stream.hold_open(preview_tx, roster_tx, record_tx, aec);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             host.peer_list().iter().any(|p| p.id == "guest-1"),
             "guest must stay visible while session is held open"
         );
+        assert!(host.guest_send_handles().is_empty());
         host.admit("guest-1").expect("admit");
+        assert_eq!(host.guest_send_handles().len(), 1);
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(
             host.peer_list()

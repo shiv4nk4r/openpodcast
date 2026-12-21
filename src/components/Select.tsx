@@ -58,6 +58,7 @@ export function Select(props: Props) {
     icon,
   } = props;
   const listId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -84,7 +85,7 @@ export function Select(props: Props) {
       if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") closeMenu();
     };
     document.addEventListener("mousedown", onDoc);
     document.addEventListener("keydown", onKey);
@@ -94,14 +95,27 @@ export function Select(props: Props) {
     };
   }, [open]);
 
+  function closeMenu() {
+    setOpen(false);
+    trigger.current?.focus();
+  }
+
+  function openMenu() {
+    if (disabled || !options.length) return;
+    const selected = options.findIndex((o) => !o.disabled && selectedValues.includes(o.value));
+    setActive(selected >= 0 ? selected : options.findIndex((o) => !o.disabled));
+    setOpen(true);
+  }
+
+  // Only focus on opening or keyboard navigation. New option arrays from a
+  // live mic meter render must not reset the current selection.
   useEffect(() => {
-    if (!open) return;
-    const idx = Math.max(
-      0,
-      options.findIndex((o) => selectedValues.includes(o.value)),
-    );
-    setActive(idx === -1 ? 0 : idx);
-  }, [open, options, selectedValues]);
+    if (open) rootRef.current?.querySelector<HTMLButtonElement>('[role="option"].is-active')?.focus();
+  }, [open, active]);
+
+  useEffect(() => {
+    if (disabled || !options.length) setOpen(false);
+  }, [disabled, options.length]);
 
   function toggleOption(value: string) {
     if (isMulti(props)) {
@@ -111,31 +125,35 @@ export function Select(props: Props) {
       props.onChange(next);
     } else {
       props.onChange(value);
-      setOpen(false);
+      closeMenu();
     }
   }
 
   function onTriggerKey(e: KeyboardEvent) {
-    if (disabled) return;
-    if (e.key === "Enter" || e.key === " " || e.key === "ArrowDown") {
+    if (["Enter", " ", "ArrowDown", "ArrowUp"].includes(e.key)) {
       e.preventDefault();
-      setOpen(true);
+      if (open) closeMenu();
+      else openMenu();
     }
   }
 
   function onListKey(e: KeyboardEvent) {
-    if (e.key === "ArrowDown") {
+    if (e.key === "Escape") {
       e.preventDefault();
-      setActive((i) => Math.min(options.length - 1, i + 1));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setActive((i) => Math.max(0, i - 1));
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      const opt = options[active];
-      if (opt && !opt.disabled) toggleOption(opt.value);
-    } else if (e.key === "Escape") {
-      setOpen(false);
+      e.stopPropagation();
+      closeMenu();
+      return;
+    }
+    if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) return;
+    e.preventDefault();
+    const step = e.key === "ArrowUp" || e.key === "End" ? -1 : 1;
+    let index = e.key === "Home" ? -1 : e.key === "End" ? options.length : active;
+    for (let i = 0; i < options.length; i++) {
+      index = (index + step + options.length) % options.length;
+      if (!options[index].disabled) {
+        setActive(index);
+        return;
+      }
     }
   }
 
@@ -143,17 +161,22 @@ export function Select(props: Props) {
     <div
       className={`op-field ${className ?? ""}`}
       ref={rootRef}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      }}
       data-open={open ? "true" : "false"}
     >
       {label && <span className="op-field-label">{label}</span>}
       <button
         type="button"
+        ref={trigger}
         className="op-select-trigger"
+        aria-label={label ? `${label}, ${options.length ? triggerText : emptyLabel}` : undefined}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={listId}
         disabled={disabled || options.length === 0}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => open ? closeMenu() : openMenu()}
         onKeyDown={onTriggerKey}
       >
         {icon && <span className="op-select-leading">{icon}</span>}
@@ -169,6 +192,7 @@ export function Select(props: Props) {
         <div
           className="op-select-menu"
           role="listbox"
+          aria-label={label || placeholder}
           id={listId}
           tabIndex={-1}
           aria-multiselectable={isMulti(props) || undefined}
@@ -186,7 +210,8 @@ export function Select(props: Props) {
                 className={`op-select-option ${selected ? "is-selected" : ""} ${
                   i === active ? "is-active" : ""
                 }`}
-                onMouseEnter={() => setActive(i)}
+                tabIndex={i === active ? 0 : -1}
+                onFocus={() => setActive(i)}
                 onClick={() => toggleOption(opt.value)}
               >
                 <span className={`op-select-check ${isMulti(props) ? "is-multi" : ""}`}>
@@ -215,7 +240,7 @@ export function Select(props: Props) {
               <button
                 type="button"
                 className="btn btn-primary op-select-done"
-                onClick={() => setOpen(false)}
+                onClick={closeMenu}
               >
                 Done
               </button>

@@ -78,16 +78,20 @@ export const api = {
   startAudioRecording: (
     sessionId: string,
     participantId: string,
+    muted: boolean,
     deviceName?: string,
     eq?: { bands: unknown[]; bypass: boolean },
   ) =>
     invoke<string>("start_audio_recording", {
       sessionId,
       participantId,
+      muted,
       deviceName: deviceName ?? null,
       eqBands: eq?.bands ?? null,
       eqBypass: eq?.bypass ?? null,
     }),
+  setRecordingMuted: (participantId: string, muted: boolean) =>
+    invoke<void>("set_recording_muted", { participantId, muted }),
   getMicLevel: (participantId: string) =>
     invoke<number>("get_mic_level", { participantId }),
   stopAudioRecording: (participantId: string) =>
@@ -155,6 +159,7 @@ export const api = {
     invoke<{
       duration_secs: number;
       offsets_ms: Record<string, number>;
+      audio_offsets_ms: Record<string, number>;
       presence_events: {
         participant_id: string;
         kind: string;
@@ -247,6 +252,8 @@ export const api = {
     }),
   listSessionFiles: (sessionId: string) =>
     invoke<string[]>("list_session_files", { sessionId }),
+  waveform: (sessionId: string, participantId: string) =>
+    invoke<{ peaks: number[]; duration: number }>("waveform", { sessionId, participantId }),
   getSessionMedia: (sessionId: string) =>
     invoke<
       {

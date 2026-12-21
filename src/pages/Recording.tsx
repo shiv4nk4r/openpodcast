@@ -46,9 +46,8 @@ import {
   resolveEqProfile,
   type EqBandType,
 } from "../lib/eq";
-import {
-  firstJoinOffsetsMs,
-} from "../lib/presence";
+import { firstJoinOffsetsMs } from "../lib/presence";
+import { formatDuration } from "../lib/playback";
 import {
   computeTransferStats,
   pushSample,
@@ -218,12 +217,15 @@ export default function Recording() {
       bands: p.bands.map((b) => ({ ...b, type: b.type as EqBandType })),
     })),
   );
+  const [echo, setEcho] = useState(settings.echo_cancellation);
   const media = useLocalMedia({
     video: !!videoMode,
     audio: true,
-    // Browser AEC off — native AEC3 uses the P2P PCM we play as reference.
-    echoCancellation: false,
+    // The native echo canceller is only available outside Windows.
+    echoCancellation: /Windows/i.test(navigator.userAgent) && echo,
     skipAutoStart: true,
+    initialMicOn: studio?.micOn,
+    initialCamOn: studio?.camOn,
     resolution: studio?.settings.resolution,
     frameRate: studio?.settings.frame_rate,
     eqProfile: eqFromSettings,
@@ -245,8 +247,14 @@ export default function Recording() {
   const [inviteCopied, setInviteCopied] = useState(false);
   const [sideTab, setSideTab] = useState<SideTab>("people");
   const [peopleOpen, setPeopleOpen] = useState(false);
-  const [micOn, setMicOn] = useState(true);
-  const [camOn, setCamOn] = useState(true);
+  const [micOn, setMicOn] = useState(studio?.micOn ?? true);
+  const [camOn, setCamOn] = useState(studio?.camOn ?? true);
+  const micEnabled = useRef(micOn);
+  const wavActive = useRef(false);
+  const [warning, setWarning] = useState("");
+  const [starting, setStarting] = useState(false);
+  const startInFlight = useRef<Promise<void> | null>(null);
+  const stopInFlight = useRef(false);
   const [layout, setLayout] = useState<Layout>("auto");
   const [recording, setRecording] = useState(false);
   const [hasRecording, setHasRecording] = useState(false);
@@ -275,12 +283,14 @@ export default function Recording() {
   );
   const hostRecvStartedAt = useRef(0);
   const [recvElapsed, setRecvElapsed] = useState(0);
-  const [hostRecvActive, setHostRecvActive] = useState(false);
+  const [expectedGuests, setExpectedGuests] = useState<string[]>([]);
+  const [receivedGuests, setReceivedGuests] = useState<string[]>([]);
+  const waitingFor = expectedGuests.filter((id) => !receivedGuests.includes(id));
+  const hostRecvActive = waitingFor.length > 0;
   const [sharing, setSharing] = useState(false);
   const [speakerOpen, setSpeakerOpen] = useState(false);
   /** Local-only listen levels for remote peers (does not change their recording). */
   const [peerVolumes, setPeerVolumes] = useState<Record<string, number>>({});
-  const [echo, setEcho] = useState(settings.echo_cancellation);
   const [audioDevice, setAudioDevice] = useState(settings.preferred_mic_id ?? "");
   const [videoDevice, setVideoDevice] = useState(settings.preferred_camera_id ?? "");
   const [speakerDevice, setSpeakerDevice] = useState(settings.preferred_speaker_id ?? "");
@@ -309,7 +319,7 @@ export default function Recording() {
   const hostSessionIdRef = useRef<string | null>(null);
   /** Prevents the studio-null effect from bouncing to `/` during intentional leave. */
   const leavingRef = useRef(false);
-  const mediaBooted = useRef(false);
+  const captureLocked = recording || countdown !== null || showStayModal;
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const speakerMenuRef = useRef<HTMLDivElement | null>(null);
@@ -345,7 +355,8 @@ export default function Recording() {
     getVideoEl,
     getStream,
     streamEpoch: media.streamEpoch,
-    camOn: camOn && !!videoMode,
+    camOn: sharing || (camOn && !!videoMode),
+    speakerId: speakerDevice,
     micOn,
     peerVolumes,
   });
@@ -433,11 +444,13 @@ export default function Recording() {
   // Guests learn the full roster (host + every guest) over the studio wire.
   useEffect(() => {
     if (!studio || studio.role !== "guest") return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void (async () => {
       try {
         const { listen } = await import("@tauri-apps/api/event");
         unlisten = await listen<{ peers: PeerInfo[] }>("studio-roster", (ev) => {
+          if (disposed) return;
           const list = ev.payload?.peers ?? [];
           setPeers(list);
           for (const p of list) {
@@ -447,16 +460,19 @@ export default function Recording() {
             });
           }
         });
+        if (disposed) unlisten?.();
       } catch {
         /* browser preview */
       }
     })();
     return () => {
+      disposed = true;
       unlisten?.();
     };
-  }, [studio]);
+  }, [studio?.role, studio?.sessionId]);
 
   useEffect(() => {
+    if (captureLocked) return;
     const nextMic = pickPreferred(deviceList.mics, settings.preferred_mic_id);
     const nextCam = pickPreferred(deviceList.cameras, settings.preferred_camera_id);
     const nextOut = pickPreferred(deviceList.speakers, settings.preferred_speaker_id);
@@ -464,6 +480,7 @@ export default function Recording() {
     if (nextCam) setVideoDevice(nextCam);
     if (nextOut) setSpeakerDevice(nextOut);
   }, [
+    captureLocked,
     deviceList.mics,
     deviceList.cameras,
     deviceList.speakers,
@@ -474,12 +491,12 @@ export default function Recording() {
 
   useEffect(() => {
     if (!audioDevice && !videoDevice) return;
-    mediaBooted.current = true;
+    if (recordingRef.current || stopInFlight.current) return;
     void media.start({
       audio: audioDevice || undefined,
       video: videoMode ? videoDevice || undefined : undefined,
     });
-  }, [audioDevice, videoDevice, videoMode]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [audioDevice, videoDevice, videoMode, media.start]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function saveDevicePrefs(next: {
     mic?: string;
@@ -490,7 +507,7 @@ export default function Recording() {
       preferred_mic_id: next.mic ?? (audioDevice || null),
       preferred_camera_id: next.camera ?? (videoDevice || null),
       preferred_speaker_id: next.speaker ?? (speakerDevice || null),
-    });
+    }).catch((e) => setWarning(`Device preferences could not be saved. ${String(e)}`));
   }
 
   const waitingPeers = useMemo(
@@ -621,11 +638,6 @@ export default function Recording() {
   }, [speakerOpen]);
 
   useEffect(() => {
-    if (!speakerDevice) return;
-    void applySpeakerOutput(speakerDevice);
-  }, [speakerDevice]);
-
-  useEffect(() => {
     try {
       localStorage.setItem("openpodcast.teleprompter", prompterScript);
     } catch {
@@ -745,6 +757,108 @@ export default function Recording() {
     }
   }
 
+  // A short take can arrive while local files are still being flushed.
+  useEffect(() => {
+    if (studio?.role !== "host") return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+      unlisten = await listen<{
+        participant_id: string;
+        file_name: string;
+        status: string;
+        bytes_received: number;
+        total_bytes: number;
+      }>("studio-transfer", ({ payload: p }) => {
+        if (disposed || !p.file_name || !["receiving", "file_saved", "done", "error"].includes(p.status)) return;
+        if (p.status === "done" && p.total_bytes > 0 && p.bytes_received === p.total_bytes) {
+          setReceivedGuests((prev) => prev.includes(p.participant_id) ? prev : [...prev, p.participant_id]);
+        }
+        hostRecvFilesRef.current.set(`${p.participant_id}:${p.file_name}`, {
+          bytes: p.bytes_received, total: p.total_bytes,
+        });
+        let bytes = 0;
+        let total = 0;
+        for (const file of hostRecvFilesRef.current.values()) {
+          bytes += file.bytes;
+          total += file.total;
+        }
+        xferSamplesRef.current = pushSample(xferSamplesRef.current, bytes, total);
+        setXferStats(computeTransferStats(xferSamplesRef.current));
+        setXferFile(p.file_name);
+      });
+      if (disposed) unlisten?.();
+    }).catch((e) => setWarning(`Unable to monitor guest uploads. ${String(e)}`));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [studio?.role, studio?.sessionId]);
+
+  useEffect(() => {
+    if (!hostRecvActive) return;
+    const tick = window.setInterval(() => {
+      setRecvElapsed(Math.floor((Date.now() - hostRecvStartedAt.current) / 1000));
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [hostRecvActive]);
+
+  const latestRecord = useRef({ start: beginRecord, stop: stopRecord });
+  latestRecord.current = { start: beginRecord, stop: stopRecord };
+
+  useEffect(() => () => {
+    clearInterval(timerRef.current);
+    clearInterval(countdownTimerRef.current);
+    screenStreamRef.current?.getTracks().forEach((track) => track.stop());
+  }, []);
+
+  // Guests mirror host countdown, then start/stop HQ local recording with the host.
+  useEffect(() => {
+    if (!studio || studio.role !== "guest") return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        unlisten = await listen<{
+          kind?: string;
+          session_id?: string;
+          seconds?: number;
+        }>("studio-record", (ev) => {
+          if (disposed || leavingRef.current || stopInFlight.current) return;
+          const kind = ev.payload?.kind;
+          if (kind === "countdown" && !recordingRef.current) {
+            const seconds = ev.payload?.seconds ?? 5;
+            runCountdown(seconds);
+          } else if (kind === "start" && !recordingRef.current) {
+            if (countdownTimerRef.current) {
+              clearInterval(countdownTimerRef.current);
+              countdownTimerRef.current = 0;
+            }
+            setCountdown(null);
+            if (ev.payload?.session_id) {
+              hostSessionIdRef.current = ev.payload.session_id;
+            }
+            latestRecord.current.start();
+          } else if (kind === "stop" && recordingRef.current) {
+            void latestRecord.current.stop();
+          }
+        });
+        if (disposed) unlisten?.();
+      } catch {
+        /* browser preview */
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
+      if (countdownTimerRef.current) {
+        clearInterval(countdownTimerRef.current);
+        countdownTimerRef.current = 0;
+      }
+    };
+  }, [studio?.role, studio?.sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
+
   if (!studio) {
     return (
       <div className="rs-studio rs-studio-leaving" aria-busy>
@@ -768,51 +882,24 @@ export default function Recording() {
     }
   }
 
-  async function applySpeakerOutput(deviceId: string) {
-    const nodes = Array.from(document.querySelectorAll("audio, video"));
-    await Promise.all(
-      nodes.map(async (node) => {
-        const el = node as HTMLMediaElement & {
-          setSinkId?: (id: string) => Promise<void>;
-        };
-        if (typeof el.setSinkId !== "function") return;
-        try {
-          await el.setSinkId(deviceId);
-        } catch {
-          /* unsupported / locked device */
-        }
-      }),
-    );
-  }
-
   async function selectSpeaker(deviceId: string) {
     setSpeakerDevice(deviceId);
     setSpeakerOpen(false);
-    await applySpeakerOutput(deviceId);
     await saveDevicePrefs({ speaker: deviceId });
   }
 
-  async function stopScreenShare(restoreCamera = true) {
+  function stopScreenShare() {
     const screen = screenStreamRef.current;
     screenStreamRef.current = null;
     screen?.getTracks().forEach((t) => t.stop());
     setSharing(false);
-    if (!restoreCamera || !studio) return;
-    try {
-      await media.start({
-        audio: audioDevice || undefined,
-        video: videoMode ? videoDevice || undefined : undefined,
-      });
-      media.toggleTrack("audio", micOn);
-      media.toggleTrack("video", camOn && videoMode);
-    } catch (e) {
-      console.warn("Failed to restore camera after screen share", e);
-    }
+    const el = getVideoEl();
+    if (el) media.setVideoEl(el);
   }
 
   async function toggleScreenShare() {
     if (sharing) {
-      await stopScreenShare(true);
+      stopScreenShare();
       return;
     }
     try {
@@ -835,18 +922,20 @@ export default function Recording() {
         return;
       }
 
-      // Swap camera video for the screen track (preview + recorder share this stream)
-      stream.getVideoTracks().forEach((t) => {
-        stream.removeTrack(t);
-        t.stop();
-      });
-      stream.addTrack(screenTrack);
+      // Adding/removing a track stops a running MediaRecorder. Only change
+      // the live preview source, leaving the local camera ISO untouched.
+      const preview = getVideoEl();
+      if (!preview || leavingRef.current || stopInFlight.current) {
+        display.getTracks().forEach((t) => t.stop());
+        return;
+      }
       screenStreamRef.current = display;
+      preview.srcObject = display;
+      void preview.play().catch(() => undefined);
       setSharing(true);
-      setCamOn(true);
 
       screenTrack.onended = () => {
-        void stopScreenShare(true);
+        stopScreenShare();
       };
     } catch (e) {
       // User cancelled the picker — stay quiet
@@ -915,17 +1004,22 @@ export default function Recording() {
   }
 
   function startCountdown() {
-    if (active.role !== "host") return;
+    if (active.role !== "host" || !media.ready || captureLocked || stopInFlight.current) return;
     void api.signalRecordCountdown(5).catch((e) => {
       console.error("signalRecordCountdown failed", e);
     });
     runCountdown(5, () => {
-      void beginRecord();
+      latestRecord.current.start();
     });
   }
 
-  async function beginRecord() {
-    if (!active || recordingRef.current) return;
+  function beginRecord() {
+    if (recordingRef.current || stopInFlight.current || leavingRef.current) return;
+    setStarting(true);
+    startInFlight.current = startLocalTracks().finally(() => setStarting(false));
+  }
+
+  async function startLocalTracks() {
     recordingRef.current = true;
     setRecording(true);
     startedAt.current = Date.now();
@@ -950,22 +1044,27 @@ export default function Recording() {
       try {
         await api.signalRecordStart(active.sessionId);
       } catch (e) {
-        console.error("signalRecordStart failed", e);
+        setWarning(`Guests may not be recording. ${String(e)}`);
       }
     }
 
+    const eq = liveEqRef.current;
+    const startedMuted = !micEnabled.current;
     try {
-      {
-        const eq = liveEqRef.current;
-        await api.startAudioRecording(
-          active.sessionId,
-          active.participantId,
-          deviceList.mics.find((d) => d.deviceId === audioDevice)?.label,
-          { bands: eq.bands, bypass: eq.bypass },
-        );
+      const selected = deviceList.mics.find((d) => d.deviceId === audioDevice);
+      await api.startAudioRecording(
+        active.sessionId,
+        active.participantId,
+        startedMuted,
+        selected?.deviceId === "default" ? undefined : selected?.label,
+        { bands: eq.bands, bypass: eq.bypass },
+      );
+      wavActive.current = true;
+      if (startedMuted !== !micEnabled.current) {
+        await syncNativeMute();
       }
-    } catch {
-      /* MediaRecorder still captures */
+    } catch (e) {
+      setWarning(`Separate WAV unavailable. Using the media stream for audio. ${String(e)}`);
     }
     try {
       const ext = media.pickRecorderExtension();
@@ -991,28 +1090,36 @@ export default function Recording() {
         },
       });
     } catch (e) {
-      console.error("Failed to start streamed video recording", e);
       try {
         media.startRecording();
-      } catch {
-        /* ignore */
+        setWarning("Streaming to disk is unavailable. This take is using memory until you stop.");
+      } catch (fallback) {
+        setWarning(`Media recording failed. ${String(fallback || e)}`);
       }
     }
   }
 
-  async function flushLocalTracks(onProgress?: (msg: string) => void) {
-    onProgress?.("Stopping microphone capture…");
+  async function syncNativeMute() {
+    if (!wavActive.current) return;
     try {
-      await Promise.race([
-        api.stopAudioRecording(active!.participantId),
-        new Promise<never>((_, rej) =>
-          setTimeout(() => rej(new Error("Audio stop timed out")), 12_000),
-        ),
-      ]);
+      await api.setRecordingMuted(active.participantId, !micEnabled.current);
     } catch (e) {
-      console.warn("stopAudioRecording", e);
+      // Fail closed if we cannot confirm that the independent mic is muted.
+      if (wavActive.current && !micEnabled.current) {
+        await api.stopAudioRecording(active.participantId).catch(() => undefined);
+        wavActive.current = false;
+      }
+      setWarning(`Could not update WAV microphone capture. Check the saved tracks. ${String(e)}`);
     }
-    onProgress?.("Finalizing camera recording…");
+  }
+
+  async function flushLocalTracks(onProgress?: (msg: string) => void) {
+    await startInFlight.current;
+    onProgress?.("Finalizing audio and video…");
+    const audioStop = wavActive.current
+      ? api.stopAudioRecording(active.participantId).then(() => null, (e) => String(e))
+      : Promise.resolve(null);
+    wavActive.current = false;
     try {
       const blob = await media.stopRecording();
       if (blob && blob.size > 0) {
@@ -1026,9 +1133,7 @@ export default function Recording() {
           ext,
         );
       } else {
-        await api
-          .finishVideoTrack(active!.sessionId, active!.participantId)
-          .catch(() => undefined);
+        await api.finishVideoTrack(active.sessionId, active.participantId);
       }
     } catch (e) {
       console.error("Video finalize failed", e);
@@ -1038,116 +1143,10 @@ export default function Recording() {
         /* ignore */
       }
       throw e;
+    } finally {
+      const error = await audioStop;
+      if (error) throw new Error(`Microphone recording could not be saved. ${error}`);
     }
-  }
-
-  async function waitForGuestVideos(guestIds: string[], timeoutMs: number) {
-    if (!guestIds.length) return;
-    const pending = new Set(guestIds);
-    hostRecvFilesRef.current = new Map();
-    xferSamplesRef.current = [];
-    hostRecvStartedAt.current = Date.now();
-    setRecvElapsed(0);
-    setHostRecvActive(true);
-    setXferFile(null);
-    setXferStats({
-      bytes: 0,
-      total: 1,
-      pct: 0,
-      bytesPerSec: 0,
-      etaSec: null,
-    });
-
-    const tick = window.setInterval(() => {
-      if (!hostRecvStartedAt.current) return;
-      setRecvElapsed(
-        Math.floor((Date.now() - hostRecvStartedAt.current) / 1000),
-      );
-    }, 250);
-
-    const { listen } = await import("@tauri-apps/api/event");
-    await new Promise<void>((resolve) => {
-      let unlisten: (() => void) | undefined;
-      const timer = window.setTimeout(() => {
-        unlisten?.();
-        resolve();
-      }, timeoutMs);
-      void listen<{
-        participant_id: string;
-        file_name: string;
-        status: string;
-        bytes_received: number;
-        total_bytes: number;
-        overall_bytes?: number;
-        overall_total?: number;
-      }>("studio-transfer", (ev) => {
-        const p = ev.payload;
-        if (!p?.participant_id || !p.file_name) return;
-
-        const key = `${p.participant_id}:${p.file_name}`;
-        const total = Math.max(
-          1,
-          p.overall_total || p.total_bytes || 1,
-        );
-        const bytes = Math.min(
-          total,
-          p.overall_bytes || p.bytes_received || 0,
-        );
-        hostRecvFilesRef.current.set(key, { bytes, total });
-
-        let sumBytes = 0;
-        let sumTotal = 0;
-        for (const f of hostRecvFilesRef.current.values()) {
-          sumBytes += f.bytes;
-          sumTotal += f.total;
-        }
-        sumTotal = Math.max(1, sumTotal);
-        xferSamplesRef.current = pushSample(
-          xferSamplesRef.current,
-          sumBytes,
-          sumTotal,
-        );
-        const stats = computeTransferStats(xferSamplesRef.current);
-        setXferStats(stats);
-        setXferFile(p.file_name || null);
-        setUploadFrac(0.55 + 0.4 * (stats.pct / 100));
-
-        const guestsDone = guestIds.length - pending.size;
-        setTransferMsg(
-          pending.size
-            ? `Receiving guest videos… ${guestsDone}/${guestIds.length} finished · ${p.file_name}`
-            : "All guest videos received.",
-        );
-
-        if (
-          p.status === "done" &&
-          p.file_name.includes("-video.") &&
-          pending.has(p.participant_id)
-        ) {
-          pending.delete(p.participant_id);
-          if (pending.size === 0) {
-            window.clearTimeout(timer);
-            unlisten?.();
-            resolve();
-          }
-        }
-      }).then((fn) => {
-        unlisten = fn;
-      });
-    });
-
-    window.clearInterval(tick);
-    setRecvElapsed(
-      Math.floor((Date.now() - hostRecvStartedAt.current) / 1000),
-    );
-    setXferStats((s) => ({
-      ...s,
-      bytes: Math.max(s.bytes, s.total),
-      total: Math.max(s.total, 1),
-      pct: 100,
-      etaSec: 0,
-    }));
-    setHostRecvActive(false);
   }
 
   async function sendTracksToHost() {
@@ -1286,12 +1285,13 @@ export default function Recording() {
 
   /** Cut live cam/mic/share the moment the take ends — HQ file save continues after. */
   function muteMeetingAV() {
+    micEnabled.current = false;
     setMicOn(false);
     setCamOn(false);
     media.toggleTrack("audio", false);
     media.toggleTrack("video", false);
     if (sharing) {
-      void stopScreenShare(false);
+      stopScreenShare();
     }
   }
 
@@ -1313,23 +1313,17 @@ export default function Recording() {
       });
       setUploadFrac(0.4);
       setTransferMsg("Saving session metadata…");
-      try {
-        await api.finalizeSession(
-          active.sessionId,
-          duration,
-          [
-            {
-              id: active.participantId,
-              name: (active.displayName || "Guest").replace(" (You)", ""),
-              role: "Guest",
-              resolution: active.settings.resolution,
-            },
-          ],
-          {},
-        );
-      } catch (e) {
-        console.warn("guest finalizeSession", e);
-      }
+      await api.finalizeSession(
+        active.sessionId,
+        duration,
+        [{
+          id: active.participantId,
+          name: (active.displayName || "Guest").replace(" (You)", ""),
+          role: "Guest",
+          resolution: active.settings.resolution,
+        }],
+        {},
+      );
       setHasRecording(true);
       setUploadFrac(0.5);
       setTransferMsg("Saved locally — sending to host…");
@@ -1347,7 +1341,21 @@ export default function Recording() {
   }
 
   async function stopRecord() {
-    if (!active) return;
+    if (!recordingRef.current || stopInFlight.current) return;
+    stopInFlight.current = true;
+    setShowStayModal(true);
+    setTransferStatus("saving");
+    // Preserve partial files on every error path, including an early Leave.
+    setHasRecording(true);
+    try {
+      await finishTake();
+    } catch (e) {
+      setTransferStatus("failed");
+      setTransferMsg(`Could not finish saving. ${String(e)} Check the recording folder before leaving.`);
+    }
+  }
+
+  async function finishTake() {
     if (active.role === "guest") {
       await stopGuestRecord();
       return;
@@ -1358,54 +1366,30 @@ export default function Recording() {
     clearInterval(timerRef.current);
     const duration = (Date.now() - startedAt.current) / 1000;
 
-    // Snapshot thumbnail while the camera is still hot, then cut live A/V.
-    try {
-      const thumb = await media.grabJpegFrame();
-      if (thumb?.length) {
-        await api.saveSessionThumbnail(active.sessionId, thumb);
-      }
-    } catch {
-      /* optional */
-    }
+    const thumbnail = media.grabJpegFrame().catch(() => null);
     muteMeetingAV();
-
-    setShowStayModal(true);
-    setTransferStatus("saving");
-    setTransferMsg(
-      "Meeting ended. Saving host tracks and collecting guest videos — keep this window open until sends finish.",
-    );
+    setTransferMsg("Saving your recording and collecting guest tracks…");
     setUploadFrac(0.1);
-
-    let guestIds: string[] = [];
-    try {
-      guestIds = await api.signalRecordStop();
-    } catch (e) {
-      console.error("signalRecordStop failed", e);
-    }
-
+    hostRecvStartedAt.current = Date.now();
+    const issues: string[] = [];
+    const stopGuests = api.signalRecordStop()
+      .then((ids) => setExpectedGuests([...new Set([
+        ...ids,
+        ...presenceEventsRef.current.filter((ev) => ev.kind === "join" &&
+          ev.participant_id !== active.participantId).map((ev) => ev.participant_id),
+      ])]))
+      .catch((e) => { issues.push(`Could not notify guests. ${String(e)}`); });
     try {
       await flushLocalTracks((msg) => {
         setTransferMsg(msg);
         setUploadFrac((f) => Math.min(0.5, f + 0.08));
       });
     } catch (e) {
-      alert(
-        `Recording could not finish saving video: ${String(e)}\n\nAudio may still be available.`,
-      );
+      issues.push(String(e));
     }
-
-    setUploadFrac(0.55);
-    setTransferStatus("sending");
-    setTransferMsg(
-      guestIds.length
-        ? `Waiting for ${guestIds.length} guest upload${guestIds.length === 1 ? "" : "s"} (up to ~90s now; they can resume later while you stay in studio)…`
-        : "No admitted guests — finishing host recording…",
-    );
-    // Don't block for multi-hour uploads — finalize with what we have;
-    // inbox stays open until Leave so late/resumed guest transfers still land.
-    if (guestIds.length) {
-      await waitForGuestVideos(guestIds, 90 * 1000);
-    }
+    await stopGuests;
+    const thumb = await thumbnail;
+    if (thumb?.length) await api.saveSessionThumbnail(active.sessionId, thumb).catch(() => undefined);
 
     const byId = new Map<
       string,
@@ -1449,67 +1433,23 @@ export default function Recording() {
     );
     setHasRecording(true);
     setUploadFrac(1);
-    setTransferStatus("done");
-    setTransferMsg(
-      guestIds.length
-        ? "Episode saved. Keep the studio open if a guest still needs to resume sending."
-        : "Episode saved on this computer.",
-    );
+    setTransferStatus(issues.length ? "failed" : "done");
+    setTransferMsg(issues.length ? issues.join(" ") : "Recording saved on this computer.");
     await refreshSessions();
   }
-
-  // Guests mirror host countdown, then start/stop HQ local recording with the host.
-  useEffect(() => {
-    if (!studio || studio.role !== "guest") return;
-    let unlisten: (() => void) | undefined;
-    void (async () => {
-      try {
-        const { listen } = await import("@tauri-apps/api/event");
-        unlisten = await listen<{
-          kind?: string;
-          session_id?: string;
-          seconds?: number;
-        }>("studio-record", (ev) => {
-          const kind = ev.payload?.kind;
-          if (kind === "countdown" && !recordingRef.current) {
-            const seconds = ev.payload?.seconds ?? 5;
-            runCountdown(seconds);
-          } else if (kind === "start" && !recordingRef.current) {
-            if (countdownTimerRef.current) {
-              clearInterval(countdownTimerRef.current);
-              countdownTimerRef.current = 0;
-            }
-            setCountdown(null);
-            if (ev.payload?.session_id) {
-              hostSessionIdRef.current = ev.payload.session_id;
-            }
-            void beginRecord();
-          } else if (kind === "stop" && recordingRef.current) {
-            void stopGuestRecord();
-          }
-        });
-      } catch {
-        /* browser preview */
-      }
-    })();
-    return () => {
-      unlisten?.();
-      if (countdownTimerRef.current) {
-        clearInterval(countdownTimerRef.current);
-        countdownTimerRef.current = 0;
-      }
-    };
-  }, [studio]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function leave() {
     if (leavingRef.current) return;
     leavingRef.current = true;
-    let saved = hasRecording;
-    if (recording) {
+    clearInterval(countdownTimerRef.current);
+    if (recordingRef.current) {
+      // Keep the transfer dialog open until the user has seen the outcome.
       await stopRecord();
-      saved = true;
+      leavingRef.current = false;
+      return;
     }
-    await stopScreenShare(false);
+    const saved = hasRecording || stopInFlight.current;
+    stopScreenShare();
     await api.leaveStudio().catch(() => undefined);
     const id = active.sessionId;
     if (!saved) {
@@ -1521,12 +1461,6 @@ export default function Recording() {
     // Navigate first so the studio-null effect cannot replace us back to `/`.
     navigate(dest, { replace: true });
     setStudio(null);
-  }
-
-  function formatTime(s: number) {
-    const m = Math.floor(s / 60);
-    const sec = s % 60;
-    return `${m.toString().padStart(2, "0")}:${sec.toString().padStart(2, "0")}`;
   }
 
   const levelPct = Math.round(media.level * 100);
@@ -1581,7 +1515,10 @@ export default function Recording() {
           )}
         </div>
         <div className="rs-top-right">
-          <button type="button" className="rs-icon-btn" onClick={() => navigate("/settings")}>
+          <button type="button" className="rs-icon-btn"
+            disabled={captureLocked || sharing || active.role === "guest" || hasAdmittedGuest}
+            title="Open settings before joining a call or recording"
+            aria-label="Settings" onClick={() => navigate("/settings")}>
             <IconSettings size={18} stroke={1.75} />
           </button>
           {active.role === "host" && (
@@ -1598,6 +1535,11 @@ export default function Recording() {
         </div>
       </header>
 
+      {(warning || media.error || deviceList.error || (!deviceList.loading && !audioDevice && !videoDevice)) && (
+        <div role="alert" className="studio-warning">
+          {media.error || warning || deviceList.error || "No input device found. Connect a microphone and check device permissions."}
+        </div>
+      )}
       <div className="rs-studio-body">
         <div className="rs-stage-wrap">
           <div
@@ -1632,7 +1574,7 @@ export default function Recording() {
                 <CamOffPlaceholder name={active.displayName} />
               )}
               <div className="rs-stage-name">
-                {sharing ? "Screen share" : active.displayName}
+                {sharing ? `Sharing live · Camera ${camOn ? "on" : "off"}` : active.displayName}
               </div>
               <StageVuMeter level={media.level} />
             </div>
@@ -1876,13 +1818,10 @@ export default function Recording() {
                         <Select
                           label="Camera"
                           icon={<IconCamera size={16} stroke={1.75} />}
+                          disabled={captureLocked || sharing}
                           value={videoDevice}
                           onChange={async (id) => {
                             setVideoDevice(id);
-                            await media.start({
-                              audio: audioDevice || undefined,
-                              video: id,
-                            });
                             await saveDevicePrefs({ camera: id });
                           }}
                           options={deviceList.cameras.map((d) => ({
@@ -1894,13 +1833,10 @@ export default function Recording() {
                         <Select
                           label="Microphone"
                           icon={<IconMicrophone size={16} stroke={1.75} />}
+                          disabled={captureLocked || sharing}
                           value={audioDevice}
                           onChange={async (id) => {
                             setAudioDevice(id);
-                            await media.start({
-                              audio: id,
-                              video: videoMode ? videoDevice || undefined : undefined,
-                            });
                             await saveDevicePrefs({ mic: id });
                           }}
                           options={deviceList.mics.map((d) => ({
@@ -1909,17 +1845,18 @@ export default function Recording() {
                           }))}
                           emptyLabel="No microphone found"
                         />
-                        <VoiceProfileSelect applyToMedia={applyLiveEq} />
+                        <VoiceProfileSelect disabled={captureLocked} applyToMedia={applyLiveEq} />
                         <label className="toggle">
-                          <span>Echo Cancellation (AEC3)</span>
+                          <span>Echo cancellation</span>
                           <input
                             type="checkbox"
+                            disabled={captureLocked || sharing}
                             checked={echo}
                             onChange={(e) => {
                               const on = e.target.checked;
                               setEcho(on);
                               void api.setNativeAec(on).catch(() => undefined);
-                              void persistSettings({ echo_cancellation: on });
+                              void persistSettings({ echo_cancellation: on }).catch((e) => setWarning(String(e)));
                             }}
                           />
                         </label>
@@ -2007,12 +1944,13 @@ export default function Recording() {
                 ? "Stop recording and end the meeting"
                 : "Start recording"
             }
+            disabled={starting || showStayModal || countdown !== null || (!recording && !media.ready)}
             onClick={() => (recording ? void stopRecord() : startCountdown())}
           >
             <span className="rs-record-dot" />
             {recording ? (
               <span className="rs-record-live-label">
-                <span className="rs-record-time">{formatTime(elapsed)}</span>
+                <span className="rs-record-time">{formatDuration(elapsed)}</span>
                 <span className="rs-record-end">Stop &amp; end meeting</span>
               </span>
             ) : (
@@ -2034,7 +1972,7 @@ export default function Recording() {
             <span className="rs-record-dot" />
             <span className="rs-record-live-label">
               <span className="rs-record-time">
-                {recording ? formatTime(elapsed) : "Get ready"}
+                {recording ? formatDuration(elapsed) : "Get ready"}
               </span>
               <span className="rs-record-end">
                 {recording ? "Recording" : "Recording soon"}
@@ -2044,11 +1982,16 @@ export default function Recording() {
         )}
         <button
           type="button"
+          aria-pressed={micOn}
+          aria-label={micOn ? "Mute microphone" : "Unmute microphone"}
+          disabled={starting}
           className={`rs-bar-item ${!micOn ? "is-off" : ""}`}
           onClick={() => {
             const next = !micOn;
+            micEnabled.current = next;
             setMicOn(next);
             media.toggleTrack("audio", next);
+            void syncNativeMute();
           }}
         >
           {micOn ? (
@@ -2061,7 +2004,9 @@ export default function Recording() {
         <button
           type="button"
           className={`rs-bar-item ${!camOn ? "is-off" : ""}`}
-          disabled={!videoMode || sharing}
+          aria-pressed={camOn}
+          aria-label={camOn ? "Turn camera off" : "Turn camera on"}
+          disabled={!videoMode}
           onClick={() => {
             const next = !camOn;
             setCamOn(next);
@@ -2125,6 +2070,8 @@ export default function Recording() {
         <button
           type="button"
           className={`rs-bar-item${sharing ? " is-active" : ""}`}
+          title="Share your screen with the call. Your camera stays on its own recording track."
+          disabled={!videoMode || !media.ready}
           onClick={() => void toggleScreenShare()}
         >
           {sharing ? (
@@ -2146,17 +2093,21 @@ export default function Recording() {
         <div className="modal-backdrop">
           <div className="modal rs-transfer-modal">
             <h3>
-              {active.role === "guest"
+              {active.role === "host" && hostRecvActive && transferStatus === "done"
+                ? "Waiting for guest tracks"
+                : active.role === "guest"
                 ? transferStatus === "done"
                   ? "Sent to host"
                   : transferStatus === "failed"
-                    ? "Saved locally — resume when host is back"
+                    ? "Recording needs attention"
                     : transferStatus === "sending"
                       ? "Uploading to host"
                       : "Finishing your recording"
                 : transferStatus === "done"
                   ? "Meeting ended — recording saved"
-                  : "Meeting ended — finishing up"}
+                  : transferStatus === "failed"
+                    ? "Recording needs attention"
+                    : "Meeting ended — finishing up"}
             </h3>
             <p style={{ color: "var(--text-muted)" }}>
               {transferMsg ||
@@ -2164,6 +2115,12 @@ export default function Recording() {
                   ? "Camera and mic are off. Your full-quality video stays on this computer until the host has a copy. If the link drops, we keep your place and you can resume."
                   : "Camera and mic are off. Guest high-quality videos arrive here when they finish sending — keep the studio open so they can reconnect.")}
             </p>
+            {hostRecvActive && (
+              <p role="status">
+                Keep this window open. Waiting for {waitingFor.map((id) => rosterRef.current.get(id)?.name || "Guest").join(", ")}.
+                Leaving closes the connection and stops unfinished uploads.
+              </p>
+            )}
             {active.role === "guest" &&
             (transferStatus === "sending" ||
               transferStatus === "done" ||
@@ -2186,7 +2143,7 @@ export default function Recording() {
               </div>
             ) : active.role === "host" &&
               (hostRecvActive ||
-                (transferStatus !== "saving" && recvElapsed > 0)) ? (
+                (transferStatus !== "saving" && expectedGuests.length > 0)) ? (
               <div style={{ margin: "16px 0" }}>
                 <TransferProgressBar
                   stats={
@@ -2200,7 +2157,7 @@ export default function Recording() {
                       ? `Receiving ${xferFile}`
                       : "Waiting for guest uploads…"
                   }
-                  doneLabel="Guest videos received"
+                  doneLabel="Guest tracks received"
                   doneMeta="received"
                   elapsedSec={recvElapsed}
                 />
@@ -2211,7 +2168,7 @@ export default function Recording() {
                   <span className="rs-xfer-label">
                     {transferStatus === "saving"
                       ? "Saving local tracks…"
-                      : "Working…"}
+                      : transferStatus === "done" ? "Saved" : "Check recording files"}
                   </span>
                   <span className="rs-xfer-pct">
                     {Math.round(Math.max(uploadFrac, 0.05) * 100)}%
@@ -2257,13 +2214,13 @@ export default function Recording() {
               <button
                 type="button"
                 className="btn btn-secondary"
-                disabled={transferStatus === "saving"}
+                disabled={transferStatus === "saving" || transferStatus === "sending"}
                 onClick={() => {
                   setShowStayModal(false);
                   void leave();
                 }}
               >
-                {active.role === "guest"
+                {hostRecvActive ? "Leave without remaining tracks" : active.role === "guest"
                   ? transferStatus === "done"
                     ? "View recordings"
                     : "Leave — retry later from Recordings"

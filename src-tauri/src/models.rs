@@ -94,6 +94,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub preferred_mic_id: Option<String>,
     #[serde(default)]
+    pub favorite_camera_ids: Vec<String>,
+    #[serde(default)]
+    pub favorite_mic_ids: Vec<String>,
+    #[serde(default)]
     pub preferred_speaker_id: Option<String>,
     /// "dark" | "light" — UI appearance preference
     #[serde(default = "default_theme")]
@@ -124,6 +128,8 @@ impl Default for AppSettings {
             echo_cancellation: true,
             preferred_camera_id: None,
             preferred_mic_id: None,
+            favorite_camera_ids: vec![],
+            favorite_mic_ids: vec![],
             preferred_speaker_id: None,
             theme: default_theme(),
             eq_profiles: Vec::new(),

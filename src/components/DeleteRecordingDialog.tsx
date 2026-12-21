@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 type Step = 1 | 2;
 
@@ -17,8 +17,15 @@ export function DeleteRecordingDialog({
 }) {
   const [step, setStep] = useState<Step>(1);
 
+  const cancel = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (open) setStep(1);
+    if (!open) return;
+    const previous = document.activeElement;
+    setStep(1);
+    cancel.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    };
   }, [open]);
 
   if (!open) return null;
@@ -44,6 +51,15 @@ export function DeleteRecordingDialog({
         aria-modal
         aria-labelledby="delete-recording-title"
         aria-describedby="delete-recording-desc"
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && !busy) onClose();
+          if (e.key === "Tab") {
+            e.preventDefault();
+            const buttons = e.currentTarget.querySelectorAll("button");
+            const next = document.activeElement === buttons[0] ? buttons[1] : buttons[0];
+            next?.focus();
+          }
+        }}
         onClick={(e) => e.stopPropagation()}
       >
         <h3 id="delete-recording-title">{title}</h3>
@@ -53,6 +69,7 @@ export function DeleteRecordingDialog({
         <div className="delete-recording-actions">
           <button
             type="button"
+            ref={cancel}
             className="btn btn-secondary"
             disabled={busy}
             onClick={onClose}
@@ -64,7 +81,7 @@ export function DeleteRecordingDialog({
               type="button"
               className="btn btn-danger"
               disabled={busy}
-              onClick={() => setStep(2)}
+              onClick={() => { setStep(2); cancel.current?.focus(); }}
             >
               Yes, delete
             </button>

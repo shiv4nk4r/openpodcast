@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 export type MediaKind = "audioinput" | "audiooutput" | "videoinput";
 
@@ -80,11 +80,15 @@ export function useDeviceList(opts?: { requestPermission?: boolean }) {
     };
   }, [refresh]);
 
-  return {
-    devices,
+  const groups = useMemo(() => ({
     cameras: devices.filter((d) => d.kind === "videoinput"),
     mics: devices.filter((d) => d.kind === "audioinput"),
     speakers: devices.filter((d) => d.kind === "audiooutput"),
+  }), [devices]);
+
+  return {
+    devices,
+    ...groups,
     loading,
     error,
     refresh,

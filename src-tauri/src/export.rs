@@ -82,6 +82,7 @@ struct TrackMedia {
     video: Option<PathBuf>,
     audio: Option<PathBuf>,
     offset_ms: u64,
+    audio_offset_ms: u64,
 }
 
 /// Light studio stage tokens — match default `[data-theme="light"]` preview.
@@ -173,6 +174,9 @@ fn track_label(t: &TrackMedia) -> String {
 pub struct SessionTimeline {
     pub duration_secs: f64,
     pub offsets_ms: HashMap<String, u64>,
+    // Before this field was introduced WAVs included leading silence.
+    #[serde(default)]
+    pub audio_offsets_ms: HashMap<String, u64>,
     pub presence_events: Vec<PresenceEvent>,
     pub participants: Vec<Participant>,
 }
@@ -288,6 +292,10 @@ pub fn load_timeline(session_dir: &Path) -> SessionTimeline {
             .get("duration_secs")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0),
+        audio_offsets_ms: sync
+            .get("audio_offsets_ms")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
         offsets_ms: sync
             .get("offsets_ms")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -563,9 +571,10 @@ pub fn render_final_video(
     for (i, t) in tracks.iter().enumerate() {
         let enable = enable_expr_for(&intervals, &t.participant_id, duration_ms);
         if let Some(ain) = audio_input_idx[i] {
+            let delay = if tracks[i].audio.is_some() { tracks[i].audio_offset_ms } else { tracks[i].offset_ms };
             let lab = format!("a{a_i}");
             fc.push(format!(
-                "[{ain}:a]aresample=48000:ocl=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=eval=frame:volume='{enable}'[{lab}]",
+                "[{ain}:a]asetpts=PTS-STARTPTS,adelay={delay}:all=1,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=eval=frame:volume='{enable}'[{lab}]",
                 ain = ain,
                 enable = enable,
                 lab = lab
@@ -655,7 +664,7 @@ pub fn render_final_audio(
 
     let out = out_dir.join("final-audio.m4a");
     let mut args: Vec<String> = vec!["-y".into()];
-    let mut input_idxs: Vec<(usize, String)> = Vec::new(); // (ffmpeg input index, participant_id)
+    let mut input_idxs: Vec<(usize, String, u64)> = Vec::new();
 
     for t in &tracks {
         let path = t
@@ -667,7 +676,8 @@ pub fn render_final_audio(
         let idx = input_idxs.len();
         args.push("-i".into());
         args.push(path.to_string_lossy().into());
-        input_idxs.push((idx, t.participant_id.clone()));
+        let delay = if t.audio.is_some() { t.audio_offset_ms } else { t.offset_ms };
+        input_idxs.push((idx, t.participant_id.clone(), delay));
     }
 
     if input_idxs.is_empty() {
@@ -676,11 +686,11 @@ pub fn render_final_audio(
 
     let mut fc: Vec<String> = Vec::new();
     let mut amix_inputs = Vec::new();
-    for (i, (ain, pid)) in input_idxs.iter().enumerate() {
+    for (i, (ain, pid, delay)) in input_idxs.iter().enumerate() {
         let enable = enable_expr_for(&intervals, pid, duration_ms);
         let lab = format!("a{i}");
         fc.push(format!(
-            "[{ain}:a]aresample=48000:ocl=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=eval=frame:volume='{enable}'[{lab}]",
+            "[{ain}:a]asetpts=PTS-STARTPTS,adelay={delay}:all=1,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=eval=frame:volume='{enable}'[{lab}]",
             ain = ain,
             enable = enable,
             lab = lab
@@ -775,12 +785,9 @@ pub fn export_nle_timeline(
     let mut clips: Vec<NleClip> = Vec::new();
     for (ti, t) in tracks.iter().enumerate() {
         let off_frames = ((t.offset_ms as f64 / 1000.0) * fps as f64).round() as i64;
-        if let Some(v) = &t.video {
-            let dest = media_dir.join(format!(
-                "{:02}-{}-video.mp4",
-                ti + 1,
-                sanitize_filename(&t.name)
-            ));
+        let video = t.video.as_ref();
+        if let Some(v) = video.filter(|v| ffmpeg.as_deref().is_none_or(|f| media_has_stream(f, v, StreamKind::Video))) {
+            let dest = media_dir.join(format!("{:02}-{}-video.mp4", ti + 1, sanitize_filename(&t.name)));
             prepare_resolve_video(ffmpeg.as_deref(), v, &dest, fps)?;
             clips.push(NleClip {
                 name: format!("{} video", t.name),
@@ -789,20 +796,29 @@ pub fn export_nle_timeline(
                 is_video: true,
             });
         }
-        if let Some(a) = &t.audio {
-            let dest = media_dir.join(format!(
-                "{:02}-{}-audio.wav",
-                ti + 1,
-                sanitize_filename(&t.name)
-            ));
+        let dest = media_dir.join(format!("{:02}-{}-audio.wav", ti + 1, sanitize_filename(&t.name)));
+        let audio_offset = if let Some(a) = t.audio.as_ref().filter(|a| hound::WavReader::open(a).is_ok()) {
             link_or_copy(a, &dest)?;
-            clips.push(NleClip {
-                name: format!("{} audio", t.name),
-                local_path: dest,
-                offset_frames: off_frames,
-                is_video: false,
-            });
-        }
+            t.audio_offset_ms
+        } else if let Some((v, ff)) = video.zip(ffmpeg.as_deref())
+            .filter(|(v, ff)| media_has_stream(ff, v, StreamKind::Audio)) {
+            // When native microphone capture failed, the camera stream still has audio.
+            let result = Command::new(ff).args(["-y", "-i"]).arg(v)
+                .args(["-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le"])
+                .arg(&dest).output().map_err(|e| e.to_string())?;
+            if !result.status.success() {
+                return Err(format!("Could not extract audio for {}", t.name));
+            }
+            t.offset_ms
+        } else {
+            continue;
+        };
+        clips.push(NleClip {
+            name: format!("{} audio", t.name),
+            local_path: dest,
+            offset_frames: (audio_offset as f64 * fps as f64 / 1000.0).round() as i64,
+            is_video: false,
+        });
     }
 
     if clips.is_empty() {
@@ -810,11 +826,8 @@ pub fn export_nle_timeline(
     }
 
     let project = xml_escape(project_name);
-    let ntsc = if matches!(fps, 24 | 30 | 60) {
-        "TRUE"
-    } else {
-        "FALSE"
-    };
+    // Studio frame rates are whole numbers, not 30000/1001 or 24000/1001.
+    let ntsc = "FALSE";
     let rate_xml = format!(
         "<rate><timebase>{fps}</timebase><ntsc>{ntsc}</ntsc></rate>"
     );
@@ -828,7 +841,8 @@ pub fn export_nle_timeline(
         let pathurl = file_url_localhost(&clip.local_path)?;
         let name = xml_escape(&clip.name);
         let start = clip.offset_frames.max(0);
-        let end = start + frames;
+        let end = frames;
+        let frames = (end - start).max(1);
         let fid = format!("file-{file_id}");
         let cid = format!("clipitem-{clip_id}");
         file_id += 1;
@@ -1070,27 +1084,34 @@ fn prepare_resolve_video(
     fps: u32,
 ) -> Result<(), String> {
     let Some(ffmpeg) = ffmpeg else {
-        // No ffmpeg — copy as-is and hope Resolve accepts the container.
-        return link_or_copy(src, dest);
+        if src.extension().and_then(|s| s.to_str()) == Some("mp4") {
+            return link_or_copy(src, dest);
+        }
+        return Err("FFmpeg is required to convert this video to MP4".into());
     };
-    // Prefer a Resolve-friendly H.264 MP4. Copy streams when possible.
-    let try_copy = Command::new(ffmpeg)
-        .args([
-            "-y",
-            "-i",
-            &src.to_string_lossy(),
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            &dest.to_string_lossy(),
-        ])
-        .output()
-        .map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
-    if try_copy.status.success() && dest.is_file() {
-        return Ok(());
+    // Remux only H.264 video. A WebM stream copied into MP4 is still VP9.
+    let probe = Command::new(ffmpeg).args(["-hide_banner", "-i"]).arg(src)
+        .output().map_err(|e| e.to_string())?;
+    if String::from_utf8_lossy(&probe.stderr).contains("Video: h264") {
+        let try_copy = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-i",
+                &src.to_string_lossy(),
+                "-an",
+                "-c:v",
+                "copy",
+                "-movflags",
+                "+faststart",
+                &dest.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
+        if try_copy.status.success() && dest.is_file() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(dest);
     }
-    let _ = std::fs::remove_file(dest);
     let reencode = Command::new(ffmpeg)
         .args([
             "-y",
@@ -1134,6 +1155,7 @@ fn write_otio(
         let target_url = file_url_localhost(local)?;
         let mut children = Vec::new();
         let off = (*offset_frames).max(0);
+        let frames = (frames - off).max(1);
         if off > 0 {
             children.push(serde_json::json!({
                 "OTIO_SCHEMA": "Gap.1",
@@ -1224,6 +1246,7 @@ fn write_fcpxml_companion(
         next += 1;
         let src = file_url_localhost(local)?;
         let ename = xml_escape(name);
+        let seq_dur = format!("{}/{fps}s", (frames - *offset_frames).max(1));
         if *is_video {
             resources.push_str(&format!(
                 r#"    <asset id="{id}" name="{ename}" start="0s" duration="{seq_dur}" hasVideo="1" hasAudio="0" format="r1">
@@ -1611,7 +1634,7 @@ fn discover_tracks(session_dir: &Path, timeline: &SessionTimeline) -> Vec<TrackM
     if let Ok(entries) = std::fs::read_dir(session_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !crate::is_recording_file(&path, false) {
                 continue;
             }
             let name = path
@@ -1621,7 +1644,9 @@ fn discover_tracks(session_dir: &Path, timeline: &SessionTimeline) -> Vec<TrackM
                 .to_string();
             let (pid, kind) = if let Some(rest) = name.strip_suffix("-video.mp4") {
                 (rest.to_string(), "video")
-            } else if let Some(rest) = name.strip_suffix("-video.webm") {
+            } else if let Some(rest) = name.strip_suffix("-video.webm")
+                .or_else(|| name.strip_suffix("-video.mov"))
+                .or_else(|| name.strip_suffix("-video.mkv")) {
                 (rest.to_string(), "video")
             } else if let Some(rest) = name.strip_suffix("-audio.wav") {
                 (rest.to_string(), "audio")
@@ -1639,6 +1664,7 @@ fn discover_tracks(session_dir: &Path, timeline: &SessionTimeline) -> Vec<TrackM
                     role: prole,
                     video: None,
                     audio: None,
+                    audio_offset_ms: *timeline.audio_offsets_ms.get(&pid).unwrap_or(&0),
                     offset_ms: *timeline.offsets_ms.get(&pid).unwrap_or(&0),
                 }
             });
@@ -2021,5 +2047,29 @@ fn run_ffmpeg(
                 return Err(format!("ffmpeg wait failed: {e}"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+
+    #[test]
+    fn raw_and_padded_tracks_have_distinct_start_times() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let sync = dir.join("sync.json");
+        std::fs::write(dir.join("guest-audio.wav"), [0u8; 100]).unwrap();
+        std::fs::write(dir.join("guest-video.mp4"), [0u8; 100]).unwrap();
+        std::fs::write(dir.join("other-video.mp4.part"), [0u8; 100]).unwrap();
+        std::fs::write(dir.join("empty-audio.wav"), [0u8; 44]).unwrap();
+        std::fs::write(&sync, r#"{"offsets_ms":{"guest":1500}}"#).unwrap();
+        let old = discover_tracks(&dir, &load_timeline(&dir));
+        assert_eq!(old.len(), 1);
+        assert_eq!((old[0].offset_ms, old[0].audio_offset_ms), (1500, 0));
+        std::fs::write(&sync, r#"{"offsets_ms":{"guest":1500},"audio_offsets_ms":{"guest":1500}}"#).unwrap();
+        let new = discover_tracks(&dir, &load_timeline(&dir));
+        assert_eq!((new[0].offset_ms, new[0].audio_offset_ms), (1500, 1500));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

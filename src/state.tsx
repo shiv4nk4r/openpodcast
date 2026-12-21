@@ -14,6 +14,8 @@ import type { AppSettings, SessionRecord, StudioRuntime } from "./types";
 interface AppCtx {
   settings: AppSettings;
   sessions: SessionRecord[];
+  sessionsError: string | null;
+  sessionsLoading: boolean;
   studio: StudioRuntime | null;
   refreshSettings: () => Promise<void>;
   refreshSessions: () => Promise<void>;
@@ -32,6 +34,8 @@ const defaultSettings: AppSettings = {
   echo_cancellation: true,
   preferred_camera_id: null,
   preferred_mic_id: null,
+  favorite_camera_ids: [],
+  favorite_mic_ids: [],
   preferred_speaker_id: null,
   theme: "light",
   eq_profiles: [],
@@ -43,34 +47,46 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [studio, setStudio] = useState<StudioRuntime | null>(null);
   const settingsRef = useRef(settings);
-  settingsRef.current = settings;
+  const settingsQueue = useRef(Promise.resolve());
+  const sessionsRequest = useRef(0);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
 
-  const refreshSettings = useCallback(async () => {
-    try {
-      setSettings(await api.getSettings());
-    } catch {
-      /* browser preview without Tauri */
-    }
+  // Queue reads and saves together so rapid preference changes merge into
+  // the last successful save, even before React has committed a render.
+  const refreshSettings = useCallback(() => {
+    settingsQueue.current = settingsQueue.current.then(async () => {
+      const next = await api.getSettings();
+      settingsRef.current = next;
+      setSettings(next);
+    }).catch(() => undefined);
+    return settingsQueue.current;
   }, []);
 
-  const persistSettings = useCallback(async (patch: Partial<AppSettings>) => {
-    const next: AppSettings = { ...settingsRef.current, ...patch };
-    try {
-      const saved = await api.saveSettings(next);
+  const persistSettings = useCallback((patch: Partial<AppSettings>) => {
+    const task = settingsQueue.current.then(async () => {
+      const saved = await api.saveSettings({ ...settingsRef.current, ...patch });
+      settingsRef.current = saved;
       setSettings(saved);
       return saved;
-    } catch (e) {
-      // Fall back to local merge so UI still reflects intent offline
-      setSettings(next);
-      throw e;
-    }
+    });
+    settingsQueue.current = task.then(() => undefined, () => undefined);
+    return task;
   }, []);
 
   const refreshSessions = useCallback(async () => {
+    const request = ++sessionsRequest.current;
+    setSessionsLoading(true);
     try {
-      setSessions(await api.listSessions());
-    } catch {
-      setSessions([]);
+      const list = await api.listSessions();
+      if (request === sessionsRequest.current) {
+        setSessions(list);
+        setSessionsError(null);
+      }
+    } catch (e) {
+      if (request === sessionsRequest.current) setSessionsError(String(e));
+    } finally {
+      if (request === sessionsRequest.current) setSessionsLoading(false);
     }
   }, []);
 
@@ -80,20 +96,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [refreshSettings, refreshSessions]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void (async () => {
       try {
         const { listen } = await import("@tauri-apps/api/event");
         unlisten = await listen<{ ok: boolean }>("drive-oauth-done", async (ev) => {
-          if (ev.payload?.ok) {
+          if (!disposed && ev.payload?.ok) {
             await refreshSettings();
           }
         });
+        if (disposed) unlisten?.();
       } catch {
         /* browser preview */
       }
     })();
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [refreshSettings]);
@@ -102,6 +121,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     () => ({
       settings,
       sessions,
+      sessionsError,
+      sessionsLoading,
       studio,
       refreshSettings,
       refreshSessions,
@@ -111,6 +132,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [
       settings,
       sessions,
+      sessionsError,
+      sessionsLoading,
       studio,
       refreshSettings,
       refreshSessions,

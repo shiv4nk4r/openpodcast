@@ -12,10 +12,8 @@ import {
 } from "@tabler/icons-react";
 import { api } from "../api";
 import { DeleteRecordingDialog } from "../components/DeleteRecordingDialog";
-import {
-  intervalsFromEvents,
-  isPresentAt,
-} from "../lib/presence";
+import { intervalsFromEvents, isPresentAt } from "../lib/presence";
+import { formatDuration, seekPosition, trackPosition } from "../lib/playback";
 import { useApp } from "../state";
 import { useTheme } from "../theme";
 import type {
@@ -33,39 +31,7 @@ interface MediaTrack {
   audioUrl: string | null;
 }
 
-function formatDuration(secs: number) {
-  const m = Math.floor(secs / 60);
-  const s = Math.floor(secs % 60);
-  return `${m}:${s.toString().padStart(2, "0")}`;
-}
-
-async function decodePeaks(
-  url: string,
-  buckets: number,
-): Promise<Float32Array | null> {
-  try {
-    const res = await fetch(url);
-    const buf = await res.arrayBuffer();
-    const ctx = new AudioContext();
-    const audio = await ctx.decodeAudioData(buf.slice(0));
-    await ctx.close();
-    const channel = audio.getChannelData(0);
-    const peaks = new Float32Array(buckets);
-    const block = Math.max(1, Math.floor(channel.length / buckets));
-    for (let i = 0; i < buckets; i++) {
-      const start = i * block;
-      const end = Math.min(channel.length, start + block);
-      let peak = 0;
-      for (let j = start; j < end; j++) {
-        peak = Math.max(peak, Math.abs(channel[j]));
-      }
-      peaks[i] = peak;
-    }
-    return peaks;
-  } catch {
-    return null;
-  }
-}
+type Waveform = { peaks: number[]; duration: number };
 
 export default function Playback() {
   const { id } = useParams();
@@ -75,11 +41,13 @@ export default function Playback() {
   const [session, setSession] = useState<SessionRecord | null>(null);
   const [tracks, setTracks] = useState<MediaTrack[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [playError, setPlayError] = useState("");
   const [playing, setPlaying] = useState(false);
   const [t, setT] = useState(0);
   const [mediaDuration, setMediaDuration] = useState(0);
   const [peaksByTrack, setPeaksByTrack] = useState<
-    Record<string, Float32Array>
+    Record<string, Waveform>
   >({});
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
@@ -88,6 +56,7 @@ export default function Playback() {
   const [deleting, setDeleting] = useState(false);
   const [previewLayout, setPreviewLayout] = useState<RenderLayout>("dynamic");
   const [presenceEvents, setPresenceEvents] = useState<PresenceEvent[]>([]);
+  const [audioOffsetsMs, setAudioOffsetsMs] = useState<Record<string, number>>({});
   const [offsetsMs, setOffsetsMs] = useState<Record<string, number>>({});
   const [nleBusy, setNleBusy] = useState(false);
   const [nleMsg, setNleMsg] = useState<string | null>(null);
@@ -98,11 +67,10 @@ export default function Playback() {
   const videoRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
   const audioRefs = useRef<Map<string, HTMLAudioElement>>(new Map());
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const duration = Math.max(
-    session?.duration_secs || 0,
-    mediaDuration || 0,
-    1,
-  );
+  const duration = session?.duration_secs || mediaDuration || 1;
+  const cursor = useRef(0);
+  const failed = useRef(new WeakSet<HTMLMediaElement>());
+  const [canvasSize, setCanvasSize] = useState(0);
 
   const participants: Participant[] = useMemo(() => {
     if (session?.participants?.length) return session.participants;
@@ -116,22 +84,29 @@ export default function Playback() {
 
   useEffect(() => {
     if (!id) return;
+    let disposed = false;
+    setLoading(true);
+    setLoadError(null);
+    setPlayError("");
+    setPlaying(false);
+    cursor.current = 0;
+    setT(0);
+    setSession(null);
+    setTracks([]);
+    setMediaDuration(0);
+    setNleMsg(null);
     (async () => {
       try {
-        const s = await api.getSession(id);
+        const [record, tl, media] = await Promise.all([
+          api.getSession(id), api.getSessionTimeline(id).catch(() => null), api.getSessionMedia(id),
+        ]);
+        if (disposed) return;
+        if (!record) throw new Error("This recording is no longer available.");
+        const s = record.participants?.length ? record : { ...record, participants: tl?.participants ?? [] };
         setSession(s);
-        try {
-          const tl = await api.getSessionTimeline(id);
-          setPresenceEvents(tl.presence_events ?? []);
-          setOffsetsMs(tl.offsets_ms ?? {});
-          if (s && tl.participants?.length && !s.participants?.length) {
-            setSession({ ...s, participants: tl.participants });
-          }
-        } catch {
-          setPresenceEvents([]);
-          setOffsetsMs({});
-        }
-        const media = await api.getSessionMedia(id);
+        setPresenceEvents(tl?.presence_events ?? []);
+        setOffsetsMs(tl?.offsets_ms ?? {});
+        setAudioOffsetsMs(tl?.audio_offsets_ms ?? {});
         const nameById = new Map(
           (s?.participants ?? []).map((p) => [p.id, p] as const),
         );
@@ -156,14 +131,18 @@ export default function Playback() {
             });
           }
         }
+        mapped.sort((a, b) => Number(b.role === "Host") - Number(a.role === "Host"));
         setTracks(mapped);
         if (!mapped.some((m) => m.videoUrl || m.audioUrl)) {
           setLoadError("No playable media found for this recording.");
         }
       } catch (e) {
-        setLoadError(String(e));
+        if (!disposed) setLoadError(String(e));
+      } finally {
+        if (!disposed) setLoading(false);
       }
     })();
+    return () => { disposed = true; };
   }, [id]);
 
   const presenceIntervals = useMemo(
@@ -175,11 +154,11 @@ export default function Playback() {
 
   const visibleTracks = useMemo(() => {
     const playable = tracks.filter((tr) => tr.videoUrl || tr.audioUrl);
-    const present = hasPresence
-      ? playable.filter((tr) =>
-          isPresentAt(presenceIntervals, tr.participant_id, t * 1000),
-        )
-      : playable;
+    const time = Math.max(0, Math.min(t, duration - 0.001)) * 1000;
+    const present = playable.filter((tr) =>
+      time >= (offsetsMs[tr.participant_id] ?? 0) &&
+      isPresentAt(presenceIntervals, tr.participant_id, time),
+    );
     if (present.length === 0) return present;
     if (previewLayout === "dynamic") {
       const speaker =
@@ -202,30 +181,33 @@ export default function Playback() {
     return present;
   }, [
     tracks,
-    hasPresence,
+    duration,
+    offsetsMs,
     presenceIntervals,
     t,
     previewLayout,
     activeSpeakerId,
   ]);
 
-  // Build real waveforms from WAV / audio tracks
+  // Read small peak arrays from the native worker instead of decoding entire
+  // recordings (including multi-gigabyte videos) on the webview heap.
   useEffect(() => {
     let cancelled = false;
-    (async () => {
-      const next: Record<string, Float32Array> = {};
+    setPeaksByTrack({});
+    if (!id) return;
+    const sessionId = id;
+    void (async () => {
       for (const tr of tracks) {
-        const url = tr.audioUrl ?? tr.videoUrl;
-        if (!url) continue;
-        const peaks = await decodePeaks(url, 900);
-        if (peaks && !cancelled) next[tr.participant_id] = peaks;
+        if (cancelled) break;
+        if (!tr.audioUrl) continue;
+        const wave = await api.waveform(sessionId, tr.participant_id).catch(() => null);
+        if (wave && !cancelled) {
+          setPeaksByTrack((prev) => ({ ...prev, [tr.participant_id]: wave }));
+        }
       }
-      if (!cancelled) setPeaksByTrack(next);
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [tracks]);
+    return () => { cancelled = true; };
+  }, [tracks, id]);
 
   function setVideoRef(pid: string, el: HTMLVideoElement | null) {
     if (el) videoRefs.current.set(pid, el);
@@ -237,126 +219,103 @@ export default function Playback() {
     else audioRefs.current.delete(pid);
   }
 
-  function mediaTimeFor(pid: string, timelineSec: number, isVideo: boolean) {
-    // WAVs are padded at finalize; raw video files are not.
-    const pad = isVideo ? (offsetsMs[pid] ?? 0) / 1000 : 0;
-    return Math.max(0, timelineSec - pad);
-  }
-
-  function seekAll(time: number) {
-    videoRefs.current.forEach((v, pid) => {
-      const local = mediaTimeFor(pid, time, true);
-      if (Number.isFinite(v.duration)) {
-        v.currentTime = Math.min(local, v.duration || local);
-      }
-    });
-    audioRefs.current.forEach((a) => {
-      if (Number.isFinite(a.duration)) {
-        a.currentTime = Math.min(time, a.duration || time);
-      }
-    });
-  }
-
-  async function playAll() {
-    const tasks: Promise<void>[] = [];
-    videoRefs.current.forEach((v) => {
-      tasks.push(v.play().then(() => undefined).catch(() => undefined));
-    });
-    // Prefer separate high-quality WAV when present (video is muted in that case)
-    audioRefs.current.forEach((a) => {
-      tasks.push(a.play().then(() => undefined).catch(() => undefined));
-    });
-    await Promise.all(tasks);
-  }
-
   function pauseAll() {
     videoRefs.current.forEach((v) => v.pause());
     audioRefs.current.forEach((a) => a.pause());
   }
 
-  useEffect(() => {
-    if (playing) void playAll();
-    else pauseAll();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing]);
+  function seek(time: number) {
+    cursor.current = seekPosition(time, duration);
+    setT(cursor.current);
+    setPlaying(false);
+  }
+
+  function togglePlayback() {
+    if (!playing && cursor.current >= duration) {
+      cursor.current = 0;
+      setT(0);
+    }
+    setPlaying((prev) => !prev);
+  }
+
+  function onMediaError(el: HTMLMediaElement, pid: string) {
+    if (failed.current.has(el)) return;
+    failed.current.add(el);
+    const video = videoRefs.current.get(pid);
+    if (el === audioRefs.current.get(pid) && video) {
+      video.muted = false;
+      setPlayError("A WAV track could not play. Using camera audio where available.");
+    } else {
+      setPlayError("A track could not play. Check the original files in the recording folder.");
+    }
+  }
 
   useEffect(() => {
-    if (!playing) return;
     let raf = 0;
-    const tick = () => {
-      // Prefer padded audio as the timeline clock.
-      const clock =
-        [...audioRefs.current.values()].find((a) => !a.paused && !a.ended) ??
-        [...videoRefs.current.values()].find((v) => !v.paused && !v.ended);
-      let timeline = t;
-      if (clock) {
-        timeline = clock.currentTime;
-        for (const [pid, v] of videoRefs.current) {
-          if (v === clock) {
-            timeline = clock.currentTime + (offsetsMs[pid] ?? 0) / 1000;
-            break;
-          }
-        }
-        setT(timeline);
-        if (clock.ended || timeline >= duration - 0.05) {
-          setPlaying(false);
-          setT(Math.min(timeline, duration));
-          pauseAll();
-        }
+    const from = cursor.current;
+    const start = performance.now();
+    let disposed = false;
+    const sync = (el: HTMLMediaElement, pid: string, video: boolean, time: number) => {
+      if (failed.current.has(el) || el.readyState < 1) return;
+      const offset = (video ? offsetsMs : audioOffsetsMs)[pid] ?? 0;
+      const pos = trackPosition(time, offset, el.duration);
+      const shouldPlay = playing && time < duration && pos.active &&
+        isPresentAt(presenceIntervals, pid, time * 1000);
+      if (!shouldPlay && !el.paused) el.pause();
+      const tolerance = playing && !el.paused ? 0.18 : 0.01;
+      if ((!playing || shouldPlay || !pos.active) && !el.seeking &&
+          Math.abs(el.currentTime - pos.local) > tolerance) {
+        el.currentTime = pos.local;
       }
-
-      if (previewLayout === "dynamic") {
-        let bestId: string | null = null;
-        let best = 0;
-        const ratio = duration > 0 ? timeline / duration : 0;
-        for (const [pid, peaks] of Object.entries(peaksByTrack)) {
-          if (
-            hasPresence &&
-            !isPresentAt(presenceIntervals, pid, timeline * 1000)
-          ) {
-            continue;
-          }
-          const idx = Math.min(
-            peaks.length - 1,
-            Math.max(0, Math.floor(ratio * peaks.length)),
-          );
-          const level = peaks[idx] ?? 0;
-          if (level > best) {
-            best = level;
-            bestId = pid;
-          }
-        }
-        if (bestId && best > 0.02) setActiveSpeakerId(bestId);
-      }
-
-      if (hasPresence) {
-        audioRefs.current.forEach((a, pid) => {
-          a.volume = isPresentAt(presenceIntervals, pid, timeline * 1000)
-            ? 1
-            : 0;
+      if (shouldPlay && el.paused && !el.ended) {
+        void el.play().catch((e) => {
+          if (!disposed && e.name !== "AbortError") onMediaError(el, pid);
         });
       }
-
-      raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    playing,
-    duration,
-    previewLayout,
-    hasPresence,
-    presenceIntervals,
-    offsetsMs,
-    peaksByTrack,
-  ]);
+    const tick = () => {
+      const time = playing ? Math.min(duration, from + (performance.now() - start) / 1000) : from;
+      cursor.current = time;
+      videoRefs.current.forEach((v, pid) => sync(v, pid, true, time));
+      audioRefs.current.forEach((a, pid) => sync(a, pid, false, time));
+      if (playing) setT(time);
+      if (previewLayout === "dynamic") {
+        let speaker: string | null = null;
+        let best = 0.02;
+        for (const [pid, wave] of Object.entries(peaksByTrack)) {
+          if (!isPresentAt(presenceIntervals, pid, time * 1000)) continue;
+          const local = time - (audioOffsetsMs[pid] ?? 0) / 1000;
+          const level = wave.peaks[Math.floor(local / wave.duration * wave.peaks.length)] ?? 0;
+          if (level > best) {
+            best = level;
+            speaker = pid;
+          }
+        }
+        if (speaker) setActiveSpeakerId(speaker);
+      }
+      if (!playing) return;
+      if (time >= duration) {
+        setPlaying(false);
+        pauseAll();
+      } else {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    tick();
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [playing, playing ? null : t, duration, previewLayout, presenceIntervals,
+    offsetsMs, audioOffsetsMs, peaksByTrack, tracks, mediaDuration]);
 
   useEffect(() => {
-    if (playing) return;
-    seekAll(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t, playing]);
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const observer = new ResizeObserver(() => setCanvasSize((n) => n + 1));
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
 
   // Draw real waveforms
   useEffect(() => {
@@ -384,16 +343,17 @@ export default function Playback() {
     const laneH = cssH / lanes;
 
     ids.forEach((pid, idx) => {
-      const peaks = peaksByTrack[pid];
+      const { peaks, duration: length } = peaksByTrack[pid];
+      const offset = (audioOffsetsMs[pid] ?? 0) / 1000;
       const yMid = laneH * idx + laneH / 2;
       ctx.fillStyle = idx % 2 === 0 ? waveA : waveB;
       const n = peaks.length;
       for (let i = 0; i < n; i++) {
-        const x = (i / n) * cssW;
+        const x = ((offset + (i / n) * length) / duration) * cssW;
         const amp = Math.max(1, peaks[i] * (laneH * 0.42));
-        ctx.fillRect(x, yMid - amp, Math.max(1, cssW / n - 0.5), amp * 2);
+        ctx.fillRect(x, yMid - amp, Math.max(1, (cssW * length) / duration / n - 0.5), amp * 2);
       }
-      const tr = tracks.find((t) => t.participant_id === pid);
+      const tr = tracks.find((track) => track.participant_id === pid);
       if (tr) {
         ctx.fillStyle = label;
         ctx.font = "600 11px Manrope, ui-sans-serif, system-ui";
@@ -406,11 +366,11 @@ export default function Playback() {
       ctx.font = "13px Manrope, ui-sans-serif, system-ui";
       ctx.fillText("Waveform loads when audio is available…", 16, cssH / 2);
     }
-  }, [peaksByTrack, tracks, t, duration, theme]);
+  }, [peaksByTrack, tracks, audioOffsetsMs, duration, theme, canvasSize]);
 
-  function onMediaMeta(el: HTMLMediaElement) {
+  function onMediaMeta(el: HTMLMediaElement, offsetMs = 0) {
     if (Number.isFinite(el.duration) && el.duration > 0) {
-      setMediaDuration((d) => Math.max(d, el.duration));
+      setMediaDuration((d) => Math.max(d, el.duration + offsetMs / 1000));
     }
   }
 
@@ -484,10 +444,11 @@ export default function Playback() {
     setNleBusy(true);
     setNleMsg(null);
     try {
-      await api.exportNleTimeline(id, {
+      const path = await api.exportNleTimeline(id, {
         resolution: session?.resolution || "1080p",
         fps: session?.frame_rate || 30,
       });
+      setNleMsg(`Export ready. ${path}`);
     } catch (e) {
       setNleMsg(String(e).replace(/^Error:\s*/i, ""));
     } finally {
@@ -551,7 +512,8 @@ export default function Playback() {
         <button
           type="button"
           className="bar-btn bar-btn-danger"
-          onClick={() => setDeleteOpen(true)}
+          disabled={nleBusy || !session}
+          onClick={() => { setPlaying(false); setDeleteOpen(true); }}
         >
           <IconTrash size={16} stroke={1.75} />
           Delete
@@ -605,7 +567,8 @@ export default function Playback() {
               {loadError}
             </div>
           )}
-          {!loadError && playable.length === 0 && (
+          {loading && <div role="status" className="tile empty">Loading tracks…</div>}
+          {!loading && !loadError && playable.length === 0 && (
             <div className="tile empty" style={{ maxWidth: "70%" }}>
               No playable tracks
             </div>
@@ -633,7 +596,8 @@ export default function Playback() {
                     playsInline
                     preload="auto"
                     muted={!!tr.audioUrl}
-                    onLoadedMetadata={(e) => onMediaMeta(e.currentTarget)}
+                    onError={(e) => onMediaError(e.currentTarget, tr.participant_id)}
+                    onLoadedMetadata={(e) => onMediaMeta(e.currentTarget, offsetsMs[tr.participant_id])}
                   />
                 ) : (
                   <div className="empty">{tr.name}</div>
@@ -643,7 +607,8 @@ export default function Playback() {
                     ref={(el) => setAudioRef(tr.participant_id, el)}
                     src={tr.audioUrl}
                     preload="auto"
-                    onLoadedMetadata={(e) => onMediaMeta(e.currentTarget)}
+                    onError={(e) => onMediaError(e.currentTarget, tr.participant_id)}
+                    onLoadedMetadata={(e) => onMediaMeta(e.currentTarget, audioOffsetsMs[tr.participant_id])}
                   />
                 )}
                 <div className="name-tag">
@@ -657,9 +622,10 @@ export default function Playback() {
       </div>
 
       <aside className="playback-side">
+        {playError && <p role="alert" className="playback-render-msg">{playError}</p>}
         <h3>Export</h3>
         <p className="playback-hint">
-          Export an XML sequence for Adobe Premiere Pro with synced ISO tracks.
+          Export synced tracks for Premiere Pro, DaVinci Resolve or Final Cut Pro.
         </p>
         <button
           type="button"
@@ -668,12 +634,12 @@ export default function Playback() {
           onClick={() => void exportForPremiere()}
         >
           <IconVideo size={16} stroke={1.75} />
-          {nleBusy ? "Exporting…" : "Export for Premiere"}
+          {nleBusy ? "Exporting…" : "Export timeline"}
         </button>
         <p className="playback-hint" style={{ marginTop: 8 }}>
-          Then in Premiere: File → Import… and choose the .xml file.
+          Import .xml in Premiere, .otio in Resolve or .fcpxml in Final Cut.
         </p>
-        {nleMsg && <p className="playback-render-msg">{nleMsg}</p>}
+        {nleMsg && <p role="status" className="playback-render-msg">{nleMsg}</p>}
         {hasPresence && (
           <p className="playback-hint" style={{ marginTop: 10 }}>
             {presenceEvents.length} presence event
@@ -753,7 +719,7 @@ export default function Playback() {
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => setPlaying((p) => !p)}
+            onClick={togglePlayback}
             disabled={!playable.length}
           >
             {playing ? (
@@ -764,18 +730,31 @@ export default function Playback() {
             {playing ? "Pause" : "Play"}
           </button>
           <span style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
-            {t.toFixed(1)}s / {duration.toFixed(1)}s
+            {formatDuration(t)} / {formatDuration(duration)}
           </span>
         </div>
         <div
           className="wave-track"
+          role="slider"
+          tabIndex={playable.length ? 0 : -1}
+          aria-label="Seek recording"
+          aria-valuemin={0}
+          aria-valuemax={duration}
+          aria-valuenow={Math.min(t, duration)}
+          aria-valuetext={formatDuration(t)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowRight") seek(t + 5);
+            else if (e.key === "ArrowLeft") seek(t - 5);
+            else if (e.key === "Home") seek(0);
+            else if (e.key === "End") seek(duration);
+            else if (e.key === " ") togglePlayback();
+            else return;
+            e.preventDefault();
+          }}
           onClick={(e) => {
+            if (!playable.length) return;
             const rect = e.currentTarget.getBoundingClientRect();
-            const ratio = (e.clientX - rect.left) / rect.width;
-            const next = ratio * duration;
-            setPlaying(false);
-            setT(next);
-            seekAll(next);
+            seek(((e.clientX - rect.left) / Math.max(1, rect.width)) * duration);
           }}
         >
           <canvas className="wave-canvas" ref={canvasRef} />

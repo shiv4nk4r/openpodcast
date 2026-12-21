@@ -93,10 +93,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     () => (id: ThemeId) => {
       setThemeState(id);
       applyTheme(id);
-      void api
-        .getSettings()
-        .then((s) => api.saveSettings({ ...s, theme: id }))
-        .catch(() => undefined);
+      // Settings persists the theme in the same transaction as device preferences.
     },
     [],
   );

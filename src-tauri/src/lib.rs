@@ -368,21 +368,8 @@ fn get_app_paths() -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 fn list_sessions(state: State<'_, Arc<AppState>>) -> Result<Vec<SessionRecord>, String> {
-    // Purge lobby-only / never-recorded sessions left over from older builds
-    let all = state.db.list_sessions()?;
-    for s in &all {
-        let has_media = PathBuf::from(&s.local_path)
-            .exists()
-            .then(|| session_has_media_files(&PathBuf::from(&s.local_path)))
-            .unwrap_or(false);
-        if s.duration_secs < 0.4 && !has_media {
-            let _ = state.db.delete_session(&s.id);
-            let _ = std::fs::remove_dir_all(&s.local_path);
-        }
-    }
-    Ok(state
-        .db
-        .list_sessions()?
+    // Listing must never delete recordings, including those on offline drives.
+    Ok(state.db.list_sessions()?
         .into_iter()
         .filter(|s| s.duration_secs >= 0.4 || {
             PathBuf::from(&s.local_path)
@@ -463,8 +450,6 @@ async fn create_studio(
         "created_at": chrono::Utc::now().to_rfc3339(),
         "offsets_ms": {},
     });
-    let draft = write_draft_sync(&state, &session_id, &sync)?;
-
     let host = StudioHost::start(
         settings.clone(),
         host_name.clone(),
@@ -475,6 +460,7 @@ async fn create_studio(
     )
     .await?;
     let ticket = host.encode_ticket()?;
+    let draft = write_draft_sync(&state, &session_id, &sync)?;
     let peers = host.peer_list();
     *state.host.lock() = Some(host);
     *state.active_session.lock() = Some(session_id.clone());
@@ -594,12 +580,11 @@ async fn join_studio(
         "invite": invite,
         "joined_at": chrono::Utc::now().to_rfc3339(),
     });
-    let draft = write_draft_sync(&state, &session_id, &sync)?;
-    *state.active_session.lock() = Some(session_id.clone());
-
     // Stay connected so the host sees us in the waiting list and can Admit.
     let (stream, host_name) =
         p2p::join_studio(&ticket, display_name.clone(), participant_id.clone()).await?;
+    let draft = write_draft_sync(&state, &session_id, &sync)?;
+    *state.active_session.lock() = Some(session_id.clone());
     *state.guest_conn.lock() = Some(stream.hold_open(
         state.preview_tx.clone(),
         state.roster_tx.clone(),
@@ -668,6 +653,7 @@ fn start_audio_recording(
     device_name: Option<String>,
     eq_bands: Option<Vec<EqBand>>,
     eq_bypass: Option<bool>,
+    muted: bool,
 ) -> Result<String, String> {
     let dir = ensure_recording_dir(&state, &session_id)?;
     let path = dir.join(format!("{participant_id}-audio.wav"));
@@ -675,12 +661,25 @@ fn start_audio_recording(
         bands: eq_bands.unwrap_or_default(),
         bypass: eq_bypass.unwrap_or(false),
     });
-    let recorder = AudioRecorder::start(path.clone(), device_name, eq)?;
-    state
-        .recorders
-        .lock()
-        .insert(participant_id.clone(), recorder);
+    let mut recorders = state.recorders.lock();
+    if recorders.contains_key(&participant_id) {
+        return Err("Microphone is already recording".into());
+    }
+    let recorder = AudioRecorder::start(path.clone(), device_name, eq, muted)?;
+    recorders.insert(participant_id, recorder);
     Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn set_recording_muted(
+    state: State<'_, Arc<AppState>>,
+    participant_id: String,
+    muted: bool,
+) -> Result<(), String> {
+    let recorders = state.recorders.lock();
+    let recorder = recorders.get(&participant_id).ok_or("No active recorder")?;
+    recorder.set_muted(muted);
+    Ok(())
 }
 
 #[tauri::command]
@@ -694,7 +693,7 @@ fn get_mic_level(state: State<'_, Arc<AppState>>, participant_id: String) -> f32
 }
 
 #[tauri::command]
-fn stop_audio_recording(
+async fn stop_audio_recording(
     state: State<'_, Arc<AppState>>,
     participant_id: String,
 ) -> Result<String, String> {
@@ -703,7 +702,9 @@ fn stop_audio_recording(
         .lock()
         .remove(&participant_id)
         .ok_or_else(|| "No active recorder".to_string())?;
-    let path = recorder.stop();
+    let path = tokio::task::spawn_blocking(move || recorder.stop())
+        .await
+        .map_err(|e| e.to_string())??;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -873,13 +874,6 @@ fn finalize_session(
             }
         }
     }
-    for (pid, pad) in &offsets {
-        let wav = dir.join(format!("{pid}-audio.wav"));
-        if wav.exists() && *pad > 0 {
-            let _ = capture::pad_wav_start(&wav, *pad);
-        }
-    }
-
     let sync_path = dir.join("sync.json");
     let mut sync: serde_json::Value = if sync_path.exists() {
         serde_json::from_str(&std::fs::read_to_string(&sync_path).unwrap_or_default())
@@ -889,6 +883,8 @@ fn finalize_session(
     };
     sync["session_id"] = serde_json::json!(session_id);
     sync["duration_secs"] = serde_json::json!(duration_secs);
+    // Keep raw audio untouched. Guest WAVs can arrive long after finalization.
+    sync["audio_offsets_ms"] = serde_json::to_value(&offsets).unwrap_or_default();
     sync["offsets_ms"] = serde_json::to_value(&offsets).unwrap_or_default();
     sync["participants"] = serde_json::to_value(&participants).unwrap_or_default();
     if let Some(events) = &presence_events {
@@ -945,42 +941,30 @@ fn finalize_session(
     record.participants = participants;
     record.local_path = dir.to_string_lossy().to_string();
     record.has_video = session_has_video_files(&dir);
-    // Only persist real takes — ignore accidental zero-length finalizes
-    if duration_secs < 0.4 && !session_has_media_files(&dir) {
-        let _ = state.db.delete_session(&session_id);
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err("Recording was too short and was discarded".into());
+    if !session_has_media_files(&dir) {
+        return Err("No usable media was written. Check your inputs and available disk space.".into());
     }
     state.db.upsert_session(&record)?;
     Ok(record)
 }
 
-fn session_has_video_files(dir: &PathBuf) -> bool {
-    std::fs::read_dir(dir)
-        .ok()
-        .map(|entries| {
-            entries.filter_map(|e| e.ok()).any(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                name.contains("-video.")
-                    && (name.ends_with(".webm")
-                        || name.ends_with(".mp4")
-                        || name.ends_with(".mov"))
-            })
-        })
-        .unwrap_or(false)
+fn is_recording_file(path: &Path, video_only: bool) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let Ok(meta) = path.metadata() else { return false };
+    if !meta.is_file() || meta.len() == 0 { return false; }
+    if name.ends_with("-audio.wav") {
+        return !video_only && meta.len() > 44;
+    }
+    ["-video.webm", "-video.mp4", "-video.mov", "-video.mkv"].iter()
+        .any(|suffix| name.ends_with(*suffix))
 }
 
-fn session_has_media_files(dir: &PathBuf) -> bool {
-    std::fs::read_dir(dir)
-        .ok()
-        .map(|entries| {
-            entries.filter_map(|e| e.ok()).any(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                name.ends_with("-audio.wav")
-                    || name.contains("-video.")
-            })
-        })
-        .unwrap_or(false)
+fn session_has_video_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|files| files.flatten().any(|e| is_recording_file(&e.path(), true)))
+}
+
+fn session_has_media_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|files| files.flatten().any(|e| is_recording_file(&e.path(), false)))
 }
 
 #[tauri::command]
@@ -988,37 +972,37 @@ fn discard_session(
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<(), String> {
-    let _ = state.db.delete_session(&session_id);
-
-    if let Some(dir) = state.session_dirs.lock().remove(&session_id) {
-        let _ = std::fs::remove_dir_all(dir);
-    } else if let Some(dir) = paths::find_recording_dir(&session_id) {
-        let _ = std::fs::remove_dir_all(dir);
+    if Uuid::parse_str(&session_id).is_err() {
+        return Err("Invalid recording identifier".into());
     }
-
-    if let Some(draft) = state.session_drafts.lock().remove(&session_id) {
-        let _ = std::fs::remove_file(draft);
-    } else if let Some(draft) = paths::find_draft_file(&session_id) {
-        let _ = std::fs::remove_file(draft);
-    }
-
-    // Legacy UUID folder cleanup
-    if let Ok(legacy_root) = paths::legacy_sessions_dir() {
-        let legacy = legacy_root.join(&session_id);
-        if legacy.exists() {
-            let _ = std::fs::remove_dir_all(legacy);
+    // Look up the original location before removing its database entry.
+    // Changing the preferred save folder must not orphan past recordings.
+    let saved = state.db.get_session(&session_id)?;
+    if let Ok(dir) = resolve_session_dir(&state, &session_id) {
+        if dir.exists() {
+            let sync = std::fs::read_to_string(dir.join("sync.json"))
+                .ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let matches_id = sync.as_ref().and_then(|s| s["session_id"].as_str()) == Some(session_id.as_str());
+            if !matches_id && dir.file_name().and_then(|n| n.to_str()) != Some(session_id.as_str()) {
+                return Err("Could not verify the recording folder. No files deleted.".into());
+            }
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("Could not delete recording: {e}"))?;
+        } else if saved.is_some() {
+            return Err("Recording folder is unavailable. Check your drive and try again.".into());
         }
+    } else if saved.is_some() {
+        return Err("Recording folder is unavailable. Check your drive and try again.".into());
     }
-
-    if state
-        .active_session
-        .lock()
-        .as_ref()
-        .map(|s| s == &session_id)
-        .unwrap_or(false)
-    {
-        *state.active_session.lock() = None;
+    state.session_dirs.lock().remove(&session_id);
+    let draft = state.session_drafts.lock().remove(&session_id)
+        .or_else(|| paths::find_draft_file(&session_id));
+    if let Some(path) = draft.filter(|p| p.is_file()) {
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
     }
+    state.db.delete_session(&session_id)?;
+    transfer_queue::remove_session(&session_id)?;
+    let mut active = state.active_session.lock();
+    if active.as_ref() == Some(&session_id) { *active = None; }
     Ok(())
 }
 
@@ -1029,6 +1013,7 @@ fn leave_studio(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     }
     *state.guest_conn.lock() = None;
     state.recorders.lock().clear();
+    state.video_writers.lock().clear();
     *state.active_session.lock() = None;
     Ok(())
 }
@@ -1154,6 +1139,7 @@ async fn generate_captions(
     let dir = PathBuf::from(&session.local_path);
     let mut all = Vec::new();
     let mut errors = Vec::new();
+    let timeline = export::load_timeline(&dir);
 
     async fn transcribe_one(
         path: &PathBuf,
@@ -1177,7 +1163,14 @@ async fn generate_captions(
         let wav = dir.join(format!("{}-audio.wav", p.id));
         if wav.exists() {
             match transcribe_one(&wav, &p.name, &engine).await {
-                Ok(cues) => all.extend(cues),
+                Ok(mut cues) => {
+                    let offset = timeline.audio_offsets_ms.get(&p.id).copied().unwrap_or(0);
+                    for cue in &mut cues {
+                        cue.start_ms += offset;
+                        cue.end_ms += offset;
+                    }
+                    all.extend(cues);
+                }
                 Err(e) => errors.push(format!("{}: {e}", p.name)),
             }
         }
@@ -1265,7 +1258,7 @@ fn get_session_timeline(
 }
 
 #[tauri::command]
-fn export_nle_timeline(
+async fn export_nle_timeline(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     resolution: Option<String>,
@@ -1276,12 +1269,12 @@ fn export_nle_timeline(
         .get_session(&session_id)?
         .ok_or_else(|| "Session not found".to_string())?;
     let dir = PathBuf::from(&session.local_path);
-    let path = export::export_nle_timeline(
+    let path = tokio::task::spawn_blocking(move || export::export_nle_timeline(
         &dir,
         &session.name,
         resolution.as_deref().unwrap_or(&session.resolution),
         fps.unwrap_or(session.frame_rate.max(1)),
-    )?;
+    )).await.map_err(|e| e.to_string())??;
     // Reveal the export folder so the user can import the .fcpxml into Resolve.
     #[cfg(target_os = "macos")]
     {
@@ -1389,6 +1382,21 @@ struct SessionMediaTrack {
 }
 
 #[tauri::command]
+async fn waveform(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    participant_id: String,
+) -> Result<serde_json::Value, String> {
+    let dir = resolve_session_dir(&state, &session_id)?;
+    if !participant_id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+        return Err("Invalid participant identifier".into());
+    }
+    let path = dir.join(format!("{participant_id}-audio.wav"));
+    tokio::task::spawn_blocking(move || capture::waveform(&path))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn get_session_media(
     state: State<'_, Arc<AppState>>,
     session_id: String,
@@ -1401,7 +1409,7 @@ fn get_session_media(
         for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
-            if !path.is_file() {
+            if !is_recording_file(&path, false) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
@@ -1418,6 +1426,7 @@ fn get_session_media(
             } else if let Some(pid) = name
                 .strip_suffix("-video.webm")
                 .or_else(|| name.strip_suffix("-video.mp4"))
+                .or_else(|| name.strip_suffix("-video.mov"))
                 .or_else(|| name.strip_suffix("-video.mkv"))
             {
                 by_id
@@ -1578,7 +1587,10 @@ fn guest_track_paths(dir: &PathBuf, participant_id: &str) -> Result<Vec<PathBuf>
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            (name.contains("-audio.") || name.contains("-video."))
+            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+            (name.ends_with("-audio.wav") && size > 44
+                || (name.ends_with("-video.webm") || name.ends_with("-video.mp4")
+                    || name.ends_with("-video.mkv")) && size > 0)
                 && name.starts_with(&format!("{participant_id}-"))
         })
         .collect())
@@ -1660,6 +1672,7 @@ async fn push_tracks_once(
     participant_id: &str,
     invite: Option<&str>,
     pending_id: &str,
+    use_live: bool,
 ) -> Result<Vec<String>, String> {
     let dir = resolve_session_dir(state, session_id)?;
     let paths = guest_track_paths(&dir, participant_id)?;
@@ -1675,14 +1688,15 @@ async fn push_tracks_once(
         .map(|p| p.offsets.clone())
         .unwrap_or_default();
 
-    let live = state
-        .guest_conn
-        .lock()
-        .as_ref()
-        .map(|s| s.send_handle());
+    let live = if use_live && state.active_session.lock().as_deref() == Some(session_id) {
+        state.guest_conn.lock().as_ref().map(|s| s.transfer_handles())
+    } else {
+        None
+    };
 
-    let (_keep_endpoint, _keep_conn, _keep_recv, send) = if let Some(send) = live {
-        (None, None, None, send)
+    let reconnected;
+    let (send, mut acks) = if let Some(handles) = live {
+        handles
     } else {
         let invite = invite
             .map(str::trim)
@@ -1702,18 +1716,13 @@ async fn push_tracks_once(
                 "Couldn’t reconnect to the host ({e}). Keep their studio open, then tap Resume sync — upload continues from where it stopped."
             )
         })?;
-        let p2p::PeerStream {
-            _endpoint,
-            _conn,
-            send,
-            recv,
-        } = stream;
-        (
-            Some(_endpoint),
-            Some(_conn),
-            Some(recv),
-            Arc::new(tokio::sync::Mutex::new(send)),
-        )
+        reconnected = stream.hold_open(
+            state.preview_tx.clone(),
+            state.roster_tx.clone(),
+            state.record_tx.clone(),
+            state.aec.clone(),
+        );
+        reconnected.transfer_handles()
     };
 
     let mut sizes: Vec<u64> = Vec::with_capacity(paths.len());
@@ -1722,20 +1731,8 @@ async fn push_tracks_once(
         sizes.push(len);
     }
     let grand_total: u64 = sizes.iter().sum::<u64>().max(1);
-    // Count already-finished files toward overall progress.
+    // A saved cursor is only a hint. Confirm every track with the receiver.
     let mut completed_before: u64 = 0;
-    for (idx, path) in paths.iter().enumerate() {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("track.bin");
-        let file_size = sizes.get(idx).copied().unwrap_or(0);
-        let resume = offsets.get(name).copied().unwrap_or(0);
-        if resume >= file_size && file_size > 0 {
-            completed_before = completed_before.saturating_add(file_size);
-        }
-    }
-
     let mut sent = Vec::new();
     for (idx, path) in paths.iter().enumerate() {
         let name = path
@@ -1745,12 +1742,10 @@ async fn push_tracks_once(
             .to_string();
         let resume = offsets.get(&name).copied().unwrap_or(0);
         let file_size = sizes.get(idx).copied().unwrap_or(0);
-        if resume >= file_size && file_size > 0 {
-            sent.push(name);
-            continue;
-        }
         match p2p::send_file_on(
             send.clone(),
+            &mut acks,
+            idx + 1 == paths.len(),
             participant_id,
             path,
             resume,
@@ -1813,13 +1808,13 @@ async fn return_local_tracks(
     // Ensure a durable queue row exists (and refresh file sizes) before sending.
     if let Some(host_sid) = host_session_id.clone() {
         let invite_s = invite.clone().unwrap_or_default();
-        let _ = enqueue_track_return_inner(
+        enqueue_track_return_inner(
             &state,
             session_id.clone(),
             host_sid,
             participant_id.clone(),
             invite_s,
-        );
+        )?;
     }
 
     const MAX_ATTEMPTS: u32 = 3;
@@ -1846,16 +1841,20 @@ async fn return_local_tracks(
             &participant_id,
             invite.as_deref(),
             &pending_id,
+            attempt == 1,
         )
         .await
         {
             Ok(sent) => {
-                let _ = transfer_queue::remove(&pending_id);
+                transfer_queue::remove(&pending_id)?;
                 return Ok(sent);
             }
             Err(e) => {
                 last_err = e.clone();
                 let _ = transfer_queue::set_error(&pending_id, e);
+                if last_err.contains("Host update required") {
+                    return Err(last_err);
+                }
                 if attempt < MAX_ATTEMPTS {
                     tokio::time::sleep(std::time::Duration::from_millis(
                         700 * u64::from(attempt),
@@ -1899,6 +1898,7 @@ pub fn run() {
             join_studio,
             list_audio_devices,
             start_audio_recording,
+            set_recording_muted,
             get_mic_level,
             stop_audio_recording,
             save_video_track,
@@ -1927,6 +1927,7 @@ pub fn run() {
             render_session,
             export_nle_timeline,
             list_session_files,
+            waveform,
             get_session_media,
             save_session_thumbnail,
             get_session_thumbnail,

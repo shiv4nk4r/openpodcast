@@ -35,10 +35,10 @@ export default function Settings() {
   const [micId, setMicId] = useState(settings.preferred_mic_id ?? "");
   const [speakerId, setSpeakerId] = useState(settings.preferred_speaker_id ?? "");
   const [favoriteCams, setFavoriteCams] = useState<string[]>(
-    settings.preferred_camera_id ? [settings.preferred_camera_id] : [],
+    settings.favorite_camera_ids ?? [],
   );
   const [favoriteMics, setFavoriteMics] = useState<string[]>(
-    settings.preferred_mic_id ? [settings.preferred_mic_id] : [],
+    settings.favorite_mic_ids ?? [],
   );
   const [paths, setPaths] = useState<{
     data: string;
@@ -64,20 +64,19 @@ export default function Settings() {
     setCameraId(settings.preferred_camera_id ?? "");
     setMicId(settings.preferred_mic_id ?? "");
     setSpeakerId(settings.preferred_speaker_id ?? "");
-    if (settings.preferred_camera_id) setFavoriteCams([settings.preferred_camera_id]);
-    if (settings.preferred_mic_id) setFavoriteMics([settings.preferred_mic_id]);
-  }, [settings]);
+    setFavoriteCams(settings.favorite_camera_ids ?? []);
+    setFavoriteMics(settings.favorite_mic_ids ?? []);
+  }, [settings.display_name, settings.recording_folder, settings.echo_cancellation,
+    settings.preferred_camera_id, settings.preferred_mic_id, settings.preferred_speaker_id]);
 
   useEffect(() => {
     if (!cameraId && devices.cameras.length) {
       const id = pickPreferred(devices.cameras, settings.preferred_camera_id);
       setCameraId(id);
-      setFavoriteCams((prev) => (prev.length ? prev : id ? [id] : []));
     }
     if (!micId && devices.mics.length) {
       const id = pickPreferred(devices.mics, settings.preferred_mic_id);
       setMicId(id);
-      setFavoriteMics((prev) => (prev.length ? prev : id ? [id] : []));
     }
     if (!speakerId && devices.speakers.length) {
       setSpeakerId(pickPreferred(devices.speakers, settings.preferred_speaker_id));
@@ -97,7 +96,7 @@ export default function Settings() {
   useEffect(() => {
     api.getAppPaths().then(setPaths).catch(() => undefined);
     // api.whisperModelStatus().then((s) => setWhisperReady(s.ready)).catch(() => undefined);
-  }, []);
+  }, [settings.recording_folder]);
 
   useEffect(() => {
     let cancelled = false;
@@ -202,6 +201,8 @@ export default function Settings() {
       display_name: displayName.trim() || "Host",
       recording_folder: folder || null,
       echo_cancellation: echo,
+      favorite_camera_ids: favoriteCams,
+      favorite_mic_ids: favoriteMics,
       preferred_camera_id: activeCam,
       preferred_mic_id: activeMic,
       preferred_speaker_id: speakerId || null,
@@ -216,11 +217,18 @@ export default function Settings() {
       await persistSettings(buildSettingsPatch());
       // if (aiUrl || aiKey) await api.setAiProvider(aiUrl, aiKey);
       setMsg("Saved");
+      return true;
     } catch (e) {
       setMsg(String(e));
+      return false;
     } finally {
       setSaving(false);
     }
+  }
+
+  async function exitSettings(path: string) {
+    window.clearTimeout(autosaveTimer.current);
+    if (await save(true)) navigate(path);
   }
 
   // Auto-persist preferences so restarts keep display name, devices, folder, etc.
@@ -291,7 +299,8 @@ export default function Settings() {
           <button
             type="button"
             className="rs-rec-back"
-            onClick={() => navigate("/")}
+            disabled={saving}
+            onClick={() => void exitSettings("/")}
           >
             <IconArrowLeft size={16} stroke={1.75} />
             Studio
@@ -299,7 +308,8 @@ export default function Settings() {
           <button
             type="button"
             className="rs-rec-back"
-            onClick={() => navigate("/recordings")}
+            disabled={saving}
+            onClick={() => void exitSettings("/recordings")}
           >
             <IconVideo size={16} stroke={1.75} />
             Recordings
@@ -388,8 +398,8 @@ export default function Settings() {
               aria-pressed={echo}
             >
               <span>
-                <strong>Echo cancellation (AEC3)</strong>
-                <small>Native WebRTC AEC on live P2P audio; off if you use headphones</small>
+                <strong>Echo cancellation</strong>
+                <small>Reduce echo during live calls when using speakers.</small>
               </span>
               <span className="rs-settings-switch" aria-hidden />
             </button>

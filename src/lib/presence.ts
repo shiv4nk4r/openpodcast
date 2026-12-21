@@ -45,6 +45,8 @@ export function isPresentAt(
   participantId: string,
   tMs: number,
 ): boolean {
+  // Recovered recordings may only have events for some tracks.
+  if (!intervals.some((iv) => iv.participant_id === participantId)) return true;
   return intervals.some(
     (iv) =>
       iv.participant_id === participantId &&
@@ -61,7 +63,8 @@ export function firstJoinOffsetsMs(
   for (const ev of events) {
     if (ev.kind !== "join") continue;
     const prev = out[ev.participant_id];
-    if (prev == null || ev.t_ms < prev) out[ev.participant_id] = ev.t_ms;
+    const time = Math.max(0, ev.t_ms);
+    if (prev == null || time < prev) out[ev.participant_id] = time;
   }
   return out;
 }

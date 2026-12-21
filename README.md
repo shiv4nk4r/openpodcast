@@ -4,25 +4,44 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![GitHub release](https://img.shields.io/github/v/release/shiv4nk4r/openpodcast)](https://github.com/shiv4nk4r/openpodcast/releases)
 
-Local desktop podcast studio (Tauri 2 + React). Riverside-style lobby → recording studio → editor, with per-person local tracks, peer invites (no hosted server), Google Drive auto-upload, and captions.
+OpenPodcast is a desktop studio for remote interviews on Windows and macOS. One host can invite up to three guests. Each person records locally, then sends their tracks to the host. The live preview and the full-quality tracks have separate capture paths.
 
 **License:** [MIT](LICENSE) · **Site:** [shiv4nk4r.github.io/openpodcast](https://shiv4nk4r.github.io/openpodcast/) · **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) · **Code signing:** [CODE_SIGNING.md](CODE_SIGNING.md) · **Security:** [SECURITY.md](SECURITY.md)
 
-## Features
+## Record an episode
 
-- **Host + guests**: create a studio, copy an invite ticket, guests paste it in the same app
-- **Modes**: audio-only or audio + video; frame rate 24/25/30/60; 720p/1080p
-- **Local HQ recording**: WAV via Rust (`cpal`) + browser MediaRecorder video tracks saved to disk
-- **Google Drive**: desktop OAuth (`drive.file`) + resumable upload (set `OPENPODCAST_GOOGLE_CLIENT_ID`)
-- **Captions**: Whisper CLI / optional cloud provider / offline energy fallback → SRT
-- **Editor**: Riverside-like chrome — timeline, captions, tracks, Share/export
+1. Open the app on each computer. Select your microphone, camera and output, then test your microphone. The host chooses the recording quality. The default is 1080p at 30 fps. Requests up to 4K and 60 fps depend on the camera and system.
+2. Select **Open studio** and copy the invite. Share the ticket privately. It contains the studio password. Guests select **Join with invite** and paste the ticket into their app.
+3. Admit guests before starting. OpenPodcast uses iroh for peer connections and can use public relays when a direct connection is unavailable.
+4. Start recording. The microphone control mutes both live audio and the local WAV. Screen sharing changes the live preview only. The camera track continues to follow the camera control.
+5. After stopping, keep the host studio open until all guest tracks arrive. The host verifies the files before marking them complete. Guests can resume interrupted transfers from **Past recordings** while the same host studio is open. Use matching builds on both ends for verified transfers.
+6. Open **Past recordings** to search by title or participant. Select the thumbnail to review the take. Use the timeline to seek, or focus it and press the arrow keys to move five seconds. **Export timeline** produces XML for Premiere, OTIO for Resolve and FCPXML for Final Cut.
 
-## Develop
+## Storage and editing
+
+OpenPodcast stores metadata in SQLite and saves media under `Recordings` in the configured folder. The original audio and video files stay on disk. New sessions store timing offsets in `sync.json`. Older recordings with silence already added to their WAV tracks are supported. A `.part` file indicates an incomplete transfer.
+
+The primary workflow is local recording, playback and timeline export. The source includes a separate editor route, caption engines and Google Drive commands. The current recordings screen opens playback, and the settings screen does not offer Drive or AI configuration.
+
+## Develop and test
+
+Use Node.js 22.19 or later, stable Rust and the Tauri 2 platform prerequisites. The desktop development command prepares the bundled FFmpeg binary.
 
 ```bash
-npm install
+npm ci
+npm test
+npm run build
 npm run tauri dev
 ```
+
+For native checks, prepare the FFmpeg sidecar and run the Rust tests from the project root.
+
+```bash
+npm run fetch-ffmpeg
+cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+```
+
+The optional network test needs access to iroh relays. Run it with `cargo test --manifest-path src-tauri/Cargo.toml --lib host_guest_iroh_hello -- --ignored`.
 
 ## Build installers
 
@@ -69,15 +88,6 @@ bash scripts/sign-notarize-dmg.sh
 ```
 
 Upload/replace that DMG on the same GitHub Release.
-
-## Google Drive
-
-1. Create a Google Cloud **Desktop** OAuth client
-2. Add redirect `http://127.0.0.1:17834/callback`
-3. Export before launch: `export OPENPODCAST_GOOGLE_CLIENT_ID=....apps.googleusercontent.com`
-4. Settings → Connect Google Drive
-
-Without a client ID, recordings still save locally (and to any folder you choose).
 
 ## License
 

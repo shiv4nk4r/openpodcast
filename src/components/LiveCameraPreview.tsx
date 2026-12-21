@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 /**
  * Live camera preview that never shows WKWebView/Safari play-pause chrome.
@@ -19,6 +19,10 @@ export function LiveCameraPreview({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef(0);
+  const attach = useCallback((el: HTMLVideoElement | null) => {
+    videoRef.current = el;
+    setVideoEl(el);
+  }, [setVideoEl]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -87,10 +91,7 @@ export function LiveCameraPreview({
   return (
     <>
       <video
-        ref={(el) => {
-          videoRef.current = el;
-          setVideoEl(el);
-        }}
+        ref={attach}
         className="rs-live-video-hidden"
         muted
         playsInline

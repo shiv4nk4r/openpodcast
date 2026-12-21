@@ -1,5 +1,6 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
+import { routeOutput } from "./useLocalMedia";
 import { api } from "../api";
 import {
   crossfadeInPlace,
@@ -176,8 +177,10 @@ export function useStudioPreview(opts: {
   camOn: boolean;
   micOn: boolean;
   /** Local listen levels for remote peers (0 = mute, 1 = default, up to 2). */
+  speakerId?: string;
   peerVolumes?: Record<string, number>;
 }) {
+  const playback = useRef<AudioContext | null>(null);
   const [admitted, setAdmitted] = useState(false);
   const volumesRef = useRef<Record<string, number>>(opts.peerVolumes ?? {});
   volumesRef.current = opts.peerVolumes ?? {};
@@ -201,6 +204,7 @@ export function useStudioPreview(opts: {
 
     try {
       playCtx = new AudioContext();
+      playback.current = playCtx;
       void playCtx.resume();
       const rate = playCtx.sampleRate || 48000;
       target = Math.round(JITTER_TARGET_16K * (rate / PCM_RATE));
@@ -250,10 +254,12 @@ export function useStudioPreview(opts: {
 
     const ctxRate = playCtx?.sampleRate || 48000;
 
+    let disposed = false;
     let unlisten: UnlistenFn | undefined;
     void (async () => {
       try {
         unlisten = await listen<PreviewEvent>("studio-preview", (ev) => {
+          if (disposed) return;
           const p = ev.payload;
           if (!p?.participant_id) return;
           if (p.participant_id.startsWith("__admit__:")) {
@@ -279,12 +285,14 @@ export function useStudioPreview(opts: {
           // Upsample 16k → device rate with cubic (less metallic than linear).
           ring.push(resampleCubic(f32, PCM_RATE, ctxRate));
         });
+        if (disposed) unlisten();
       } catch {
         /* browser preview without Tauri */
       }
     })();
 
     return () => {
+      disposed = true;
       unlisten?.();
       try {
         playProc?.disconnect();
@@ -292,10 +300,17 @@ export function useStudioPreview(opts: {
       } catch {
         /* ignore */
       }
+      playback.current = null;
       void playCtx?.close().catch(() => undefined);
       rings.clear();
     };
   }, [opts.active, opts.participantId]);
+
+  useEffect(() => {
+    if (playback.current && opts.speakerId) {
+      void routeOutput(playback.current, opts.speakerId);
+    }
+  }, [opts.active, opts.participantId, opts.speakerId]);
 
   useEffect(() => {
     if (!opts.active || !sendEnabled) return;
@@ -489,6 +504,7 @@ export function useRemotePeerVideo(
       levelSmooth.current = 0;
       return;
     }
+    let disposed = false;
     let unlisten: UnlistenFn | undefined;
     let decayId = 0;
 
@@ -522,6 +538,7 @@ export function useRemotePeerVideo(
     void (async () => {
       try {
         unlisten = await listen<PreviewEvent>("studio-preview", (ev) => {
+          if (disposed) return;
           const p = ev.payload;
           if (!p || p.participant_id !== peerId) return;
 
@@ -553,11 +570,13 @@ export function useRemotePeerVideo(
             scheduleLevel();
           }
         });
+        if (disposed) unlisten();
       } catch {
         /* ignore */
       }
     })();
     return () => {
+      disposed = true;
       unlisten?.();
       window.clearTimeout(staleTimer.current);
       window.clearInterval(decayId);

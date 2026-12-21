@@ -12,6 +12,7 @@ import {
   IconVideo,
   IconWaveSine,
 } from "@tabler/icons-react";
+import { formatDuration } from "../lib/playback";
 import { api } from "../api";
 import { DeleteRecordingDialog } from "../components/DeleteRecordingDialog";
 import { TransferProgressBar } from "../components/TransferProgressBar";
@@ -68,12 +69,6 @@ type SyncProgress = {
   error?: string;
   samples: TransferSample[];
 };
-
-function formatDuration(secs: number) {
-  const m = Math.floor(secs / 60);
-  const s = Math.floor(secs % 60);
-  return `${m}:${s.toString().padStart(2, "0")}`;
-}
 
 function statsFor(prog: SyncProgress | undefined, done: boolean): TransferStats {
   if (done) {
@@ -168,8 +163,14 @@ function SyncRing({
 }
 
 export default function Dashboard() {
-  const { sessions: sessionsRaw, refreshSessions } = useApp();
+  const { sessions: sessionsRaw, refreshSessions, sessionsLoading, sessionsError } = useApp();
+  const [query, setQuery] = useState("");
   const sessions = Array.isArray(sessionsRaw) ? sessionsRaw : [];
+  const term = query.trim().toLocaleLowerCase();
+  const results = useMemo(() => !term ? sessions : sessions.filter((session) =>
+    [session.name, ...(session.participants ?? []).map((p) => p.name)]
+      .some((name) => name.toLocaleLowerCase().includes(term)),
+  ), [sessions, term]);
   const navigate = useNavigate();
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -184,6 +185,7 @@ export default function Dashboard() {
     Record<string, SyncProgress>
   >({});
   const [syncedIds, setSyncedIds] = useState<Record<string, boolean>>({});
+  const [syncBusy, setSyncBusy] = useState(false);
   const activeSyncSession = useRef<string | null>(null);
   const samplesRef = useRef<Record<string, TransferSample[]>>({});
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -203,6 +205,7 @@ export default function Dashboard() {
   }, [refreshSessions]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void (async () => {
       try {
@@ -216,6 +219,7 @@ export default function Dashboard() {
           overall_bytes?: number;
           overall_total?: number;
         }>("studio-transfer", (ev) => {
+          if (disposed) return;
           const sessionId = activeSyncSession.current;
           if (!sessionId || !ev.payload) return;
           const p = ev.payload;
@@ -248,11 +252,13 @@ export default function Dashboard() {
             },
           }));
         });
+        if (disposed) unlisten?.();
       } catch {
         /* browser preview */
       }
     })();
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
@@ -354,6 +360,7 @@ export default function Dashboard() {
     if (activeSyncSession.current) return;
     const sid = item.local_session_id;
     activeSyncSession.current = sid;
+    setSyncBusy(true);
     const seed = pendingResumeStats(item);
     samplesRef.current[sid] = [
       { bytes: seed.bytes, total: seed.total, at: Date.now() },
@@ -411,6 +418,7 @@ export default function Dashboard() {
       await refreshPending();
     } finally {
       activeSyncSession.current = null;
+      setSyncBusy(false);
     }
   }
 
@@ -473,10 +481,14 @@ export default function Dashboard() {
       <div className="rs-rec-shell">
         <p className="rs-lobby-eyebrow">Your library</p>
         <h1 className="rs-lobby-title">Past recordings</h1>
-        <p className="rs-rec-sub">
-          Takes saved on this machine. Interrupted guest uploads stay queued —
-          open <strong>Resume sync</strong> anytime while the host studio is up.
-        </p>
+        <p className="rs-rec-sub">Open a recording to review the tracks or export a timeline.</p>
+        {sessionsError && (
+          <div className="rs-device-warning" role="alert">
+            Could not refresh recordings. {sessionsError}
+            <button type="button" className="rs-link" onClick={() => void refreshSessions()}>Retry</button>
+          </div>
+        )}
+        {sessionsLoading && <p role="status">Loading recordings…</p>}
 
         {pendingTransfers.length > 0 && (
           <section className="rs-pending-transfers">
@@ -522,7 +534,7 @@ export default function Dashboard() {
                         <button
                           type="button"
                           className="btn btn-primary rs-pending-resume"
-                          disabled={!!ui.busy}
+                          disabled={syncBusy}
                           onClick={() => void syncToHost(item)}
                         >
                           <IconUpload size={15} stroke={1.75} />
@@ -553,7 +565,15 @@ export default function Dashboard() {
           </section>
         )}
 
-        {sessions.length === 0 && pendingTransfers.length === 0 ? (
+        {sessions.length > 0 && (
+          <div className="library-toolbar">
+            <input type="search" aria-label="Search recordings by name or participant"
+              placeholder="Search by recording or participant" value={query}
+              onChange={(e) => setQuery(e.target.value)} />
+            <span role="status">{results.length} of {sessions.length} recordings</span>
+          </div>
+        )}
+        {!sessionsLoading && !sessionsError && !sessions.length && !pendingTransfers.length ? (
           <div className="rs-rec-empty">
             <IconWaveSine size={36} stroke={1.5} />
             <p>No recordings yet.</p>
@@ -566,9 +586,14 @@ export default function Dashboard() {
               Open studio
             </button>
           </div>
-        ) : sessions.length > 0 ? (
+        ) : sessions.length > 0 && results.length === 0 ? (
+          <div className="rs-rec-empty">
+            <p>No recordings match your search.</p>
+            <button type="button" className="btn btn-secondary" onClick={() => setQuery("")}>Clear search</button>
+          </div>
+        ) : results.length > 0 ? (
           <div className="rs-rec-grid">
-            {sessions.map((s) => {
+            {results.map((s) => {
               const ui = syncUiForSession(s.id);
               return (
                 <div
@@ -651,7 +676,7 @@ export default function Dashboard() {
                           busy={!!ui.busy}
                           done={!!ui.done}
                           title={ui.title}
-                          disabled={!ui.pending && !ui.busy && !ui.done}
+                          disabled={!ui.pending || syncBusy}
                           onClick={() => {
                             if (ui.pending) void syncToHost(ui.pending);
                           }}
@@ -659,6 +684,7 @@ export default function Dashboard() {
                         <button
                           type="button"
                           className="rs-rec-delete"
+                          disabled={!!ui.busy}
                           title="Delete recording"
                           aria-label={`Delete ${s.name}`}
                           onClick={() => setPendingDelete(s)}

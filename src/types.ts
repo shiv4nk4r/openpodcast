@@ -70,6 +70,8 @@ export interface AppSettings {
   echo_cancellation: boolean;
   preferred_camera_id: string | null;
   preferred_mic_id: string | null;
+  favorite_camera_ids: string[];
+  favorite_mic_ids: string[];
   preferred_speaker_id: string | null;
   /** "dark" | "light" */
   theme: string;
@@ -111,6 +113,8 @@ export interface CaptionCue {
 }
 
 export interface StudioRuntime {
+  micOn: boolean;
+  camOn: boolean;
   role: "host" | "guest";
   sessionId: string;
   participantId: string;
